@@ -1,7 +1,39 @@
 # Unreleased
 
-  * Align loss-based BWE bounds with libwebrtc to prevent pacer panics under sustained loss #1137
-  * Reject conflicting payload type mappings in remote SDP #1154
+  * Drain bundled OpenSSL DTLS records and bound unread input #1221
+  * Skip frame-mode media scans during timeout and poll in `rtp_mode` #1232
+  * Drop oversized OpenSSL DTLS datagrams so queued output can proceed #1228
+  * Let `STR0M_APPLE_CRYPTO_NAMESPACE` give the Apple crypto bridge its own names #1225
+  * Skip incompatible TCP candidate pairs during ICE checks #1226
+  * Avoid copying DTLS-SRTP keying material during SRTP setup #1209
+  * Speed up Annex B scanning in H.264, H.265, and H.266 packetization #1229
+  * Configure the receive stream NACK window through the direct API #1178
+  * Add `DirectApi::send_sr_req` to request an RTCP Sender Report (breaking) #1220
+  * Accept SDP ICE candidate extensions in any order #1218
+  * Start SDP-negotiated DTLS when ICE can carry the handshake #1217
+  * Speed up NACK processing for large retransmission queues #1195
+  * Stop polling for a data channel stream ID while all IDs are in use #1227
+  * Correct RTCP RTT rounding and timestamp wraparound #1165
+  * Draw ICE credentials, STUN ids and SSRCs from the provider random source #1207
+  * Require a random source when the `fastrand` fallback is disabled (breaking) #1207
+  * Preserve a rejected SDP application section without starting SCTP #1183
+  * Add `Rtc::recycle` to reuse the buffers of sent datagrams #1173
+  * Reduce the bandwidth estimate when corrected RTT exceeds three seconds #1190
+  * Use robust TWCC throughput estimates and align AIMD backoff with libwebrtc #1188
+  * Send the ICE nomination at once on a pair that is being kept alive #1192
+  * Align ALR detector defaults with GoogCC #1182
+  * Put ICE candidates on the first bundled media section #1187
+  * Expose local ICE candidate preference in `RtcConfig` #1180
+  * Use provider SCTP randomness and return SCTP setup errors (breaking) #1170
+
+# 0.26.0
+
+  * Follow libWebRTC ICE nominations after NAT rebinding #1168
+  * Support the Dependency Descriptor RTP header extension #1105
+  * Build `Mid`, `Rid` and the other id types from `&str` without allocating #1172
+  * Prefer BUNDLE media transport attributes over SDP session defaults #1158
+  * Warn and ignore conflicting SDP mappings without panicking #1159
+  * Align loss-based BWE bounds with libwebrtc #1137
   * Keep `~` in sanitised msid ids #1142
   * Saturate VLA resolutions of 65536 instead of overflowing #1153
   * Cap TWCC feedback runs at 8191 packets, longer runs were sent as zero-length runs #1150
@@ -10,10 +42,11 @@
   * Skip zero-length TWCC run chunks instead of panicking #1143
   * Ignore remote ICE candidates and STUN messages with port 0 or an unspecified IP #1148
   * Limit TWCC feedback reports to 65535 packets #1151
-  * Write and read the `color-space` RTP header extension #1135
+  * `color-space` RTP header extension (breaking) #1135
   * Resend a NACKed packet at most once per round trip #1134
   * Exclude recovered RTX packets from primary stream jitter reports #1121
   * Allow disabling BWE estimate smoothing #1119
+  * Update `url` to 2.5.9 for RUSTSEC-2026-0592 #1177
 
 # 0.25.0
 

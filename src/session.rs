@@ -32,6 +32,7 @@ use crate::rtp_::Pt;
 use crate::rtp_::SRTCP_OVERHEAD;
 use crate::rtp_::SeqNo;
 use crate::rtp_::SeqNoWindow;
+use crate::rtp_::SrReq;
 use crate::rtp_::{Bitrate, ExtensionMap, Goodbye, Mid, ReportList, Rtcp, RtcpFb};
 use crate::rtp_::{Dlrr, DlrrItem, ExtendedReport, ReportBlock};
 use crate::rtp_::{RtpHeader, SessionId, TwccPacketId};
@@ -53,6 +54,10 @@ const TWCC_INTERVAL: Duration = Duration::from_millis(50);
 /// Maximum number of pending RRTR entries before oldest are dropped.
 const MAX_PENDING_RRTRS: usize = 300;
 
+/// The most recycled buffers a session keeps. A caller that hands back more
+/// than it sends between polls only frees the rest.
+const RECYCLED_MAX: usize = 32;
+
 /// Maximum number of DLRR items to include in a single ExtendedReport.
 const MAX_DLRR_PER_REPORT: usize = 50;
 
@@ -67,8 +72,8 @@ pub(crate) struct Session {
     // The actual RTP encoded streams.
     pub streams: Streams,
 
-    /// The app m-line. Spliced into medias above.
-    app: Option<(Mid, usize)>,
+    /// Application data transport state.
+    app: Option<Application>,
 
     reordering_size_audio: usize,
     reordering_size_video: usize,
@@ -109,6 +114,10 @@ pub(crate) struct Session {
 
     // temporary buffer when getting the next (unencrypted) RTP packet from Media line.
     poll_packet_buf: Vec<u8>,
+
+    // Buffers of sent datagrams handed back with `Rtc::recycle`. SRTP and
+    // SRTCP protection writes into them before it allocates a new one.
+    recycled: Vec<Vec<u8>>,
 
     // Next packet for RtpPacket event.
     pending_packet: Option<RtpPacket>,
@@ -156,6 +165,13 @@ struct LastRrtr {
     lrr: u32,
     /// When the RRTR arrived locally.
     received_at: Instant,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Application {
+    pub mid: Mid,
+    pub index: usize,
+    pub enabled: bool,
 }
 
 impl Session {
@@ -210,6 +226,7 @@ impl Session {
             pacer,
             pacer_control: PacerControl::new(),
             poll_packet_buf: vec![0; 2000],
+            recycled: Vec::new(),
             pending_packet: None,
             media_bytes_rx: 0,
             media_bytes_tx: 0,
@@ -244,22 +261,17 @@ impl Session {
         self.id
     }
 
-    pub fn set_app(&mut self, mid: Mid, index: usize) -> Result<(), String> {
-        if let Some((mid_existing, index_existing)) = self.app {
-            if mid_existing != mid {
-                return Err(format!("App mid changed {} != {}", mid, mid_existing,));
-            }
-            if index_existing != index {
-                return Err(format!("App index changed {} != {}", index, index_existing,));
-            }
-        } else {
-            self.app = Some((mid, index));
-        }
-        Ok(())
+    pub fn app(&self) -> Option<&Application> {
+        self.app.as_ref()
     }
 
-    pub fn app(&self) -> &Option<(Mid, usize)> {
-        &self.app
+    pub fn app_disabled(&self) -> bool {
+        self.app.is_some_and(|app| !app.enabled)
+    }
+
+    pub fn set_app(&mut self, app: Application) {
+        assert!(self.app.is_none());
+        self.app = Some(app);
     }
 
     pub fn set_keying_material(
@@ -458,6 +470,26 @@ impl Session {
         Some(())
     }
 
+    /// Enqueue a Picture Loss Indication (PLI, PT=206 FMT=1) for `media_ssrc`, to be
+    /// sent as part of the regular RTCP compound packet. The feedback packet's sender
+    /// SSRC is set to `sender_ssrc`.
+    pub(crate) fn send_pli_feedback(&mut self, sender_ssrc: Ssrc, media_ssrc: Ssrc) {
+        self.feedback_tx.push_back(Rtcp::Pli(Pli {
+            sender_ssrc,
+            ssrc: media_ssrc,
+        }));
+    }
+
+    /// Enqueue a Sender Report request (RTCP-SR-REQ, PT=205 FMT=5) for `media_ssrc`, to
+    /// be sent as part of the regular RTCP compound packet. The feedback packet's sender
+    /// SSRC is set to `sender_ssrc`.
+    pub(crate) fn send_sr_req(&mut self, sender_ssrc: Ssrc, media_ssrc: Ssrc) {
+        self.feedback_tx.push_back(Rtcp::SrReq(SrReq {
+            sender_ssrc,
+            ssrc: media_ssrc,
+        }));
+    }
+
     /// Enqueue an application-specific feedback message (PSFB FMT=15, PT=206) for
     /// transmission as part of the regular RTCP compound packet.
     pub(crate) fn send_app_specific_feedback(
@@ -474,16 +506,6 @@ impl Session {
         };
         self.feedback_tx
             .push_back(Rtcp::AppSpecificFeedback(feedback));
-    }
-
-    /// Enqueue a Picture Loss Indication (PLI, PT=206 FMT=1) for `media_ssrc`, to be
-    /// sent as part of the regular RTCP compound packet. The feedback packet's sender
-    /// SSRC is set to `sender_ssrc`.
-    pub(crate) fn send_pli_feedback(&mut self, sender_ssrc: Ssrc, media_ssrc: Ssrc) {
-        self.feedback_tx.push_back(Rtcp::Pli(Pli {
-            sender_ssrc,
-            ssrc: media_ssrc,
-        }));
     }
 
     pub fn handle_rtp_receive(&mut self, now: Instant, message: &[u8], wake: &mut Wake) {
@@ -1107,6 +1129,9 @@ impl Session {
     }
 
     fn update_receive_recovery(&mut self) {
+        if self.rtp_mode {
+            return;
+        }
         for media in self.medias.iter_mut().filter(|m| m.kind().is_video()) {
             let mid = media.mid();
             for (rid, buf) in media.receive_buffers() {
@@ -1221,7 +1246,8 @@ impl Session {
         data.truncate(len);
 
         let srtp = self.srtp_tx.as_mut()?;
-        let protected = srtp.protect_rtcp(&data);
+        let out = self.recycled.pop().unwrap_or_default();
+        let protected = srtp.protect_rtcp(&data, out);
 
         assert!(
             protected.len() < self.mtu(),
@@ -1229,6 +1255,13 @@ impl Session {
         );
 
         Some(protected.into())
+    }
+
+    /// Keeps the buffer of a sent datagram for a later protect to reuse.
+    pub fn recycle(&mut self, buf: Vec<u8>) {
+        if self.recycled.len() < RECYCLED_MAX {
+            self.recycled.push(buf);
+        }
     }
 
     fn poll_packet(&mut self, now: Instant) -> Option<DatagramSend> {
@@ -1277,7 +1310,8 @@ impl Session {
             raw_packets.push_back(Box::new(RawPacket::RtpTx(header.clone(), buf.clone())));
         }
 
-        let protected = srtp_tx.protect_rtp(buf, &header, *seq_no);
+        let out = self.recycled.pop().unwrap_or_default();
+        let protected = srtp_tx.protect_rtp(buf, &header, *seq_no, out);
 
         if twcc_enabled {
             let packet_id = if let Some(cluster) = cluster_id {
@@ -1291,6 +1325,9 @@ impl Session {
 
         // Update BWE subsystem
         if let Some(bwe) = self.bwe.as_mut() {
+            if twcc_enabled {
+                bwe.on_twcc_packet_sent(now);
+            }
             bwe.on_media_sent(payload_size.into(), is_padding, now);
         }
 
@@ -1315,12 +1352,17 @@ impl Session {
         let nack_at = self.nack_at();
         let twcc_at = self.twcc_at();
         let pacing_at = self.pacer.poll_timeout();
-        let packetize_at = self.medias.iter().filter_map(|m| m.poll_timeout()).min();
-        let receive_at = self
-            .medias
-            .iter_mut()
-            .filter_map(|media| media.poll_receive_timeout(self.reordering_timeout_audio))
-            .min();
+        let (packetize_at, receive_at) = if self.rtp_mode {
+            (None, None)
+        } else {
+            let packetize_at = self.medias.iter().filter_map(|m| m.poll_timeout()).min();
+            let receive_at = self
+                .medias
+                .iter_mut()
+                .filter_map(|media| media.poll_receive_timeout(self.reordering_timeout_audio))
+                .min();
+            (packetize_at, receive_at)
+        };
         let paused_at = self.paused_at();
         let send_stream_at = self.streams.send_stream();
         let request_at = self.streams.pending_request();
@@ -1346,8 +1388,7 @@ impl Session {
     }
 
     pub fn has_mid(&self, mid: Mid) -> bool {
-        self.medias.iter().any(|m| m.mid() == mid)
-            || self.app.is_some_and(|(app_mid, _)| app_mid == mid)
+        self.medias.iter().any(|m| m.mid() == mid) || self.app.is_some_and(|app| app.mid == mid)
     }
 
     fn regular_feedback_at(&self) -> Option<Instant> {
@@ -1419,7 +1460,7 @@ impl Session {
 
     #[allow(dead_code)]
     pub fn line_count(&self) -> usize {
-        self.medias.len() + if self.app.is_some() { 1 } else { 0 }
+        self.medias.len() + usize::from(self.app.is_some())
     }
 
     pub fn add_media(&mut self, media: Media) {
@@ -1474,6 +1515,9 @@ impl Session {
     }
 
     fn do_payload(&mut self, now: Instant) -> Result<(), RtcError> {
+        if self.rtp_mode {
+            return Ok(());
+        }
         let mtu = self.mtu();
         for m in &mut self.medias {
             m.do_payload(
@@ -1620,56 +1664,6 @@ mod tests {
     use crate::poll::Readiness;
     use crate::rtp_::RtcpPacket;
 
-    #[test]
-    fn rejected_primary_collision_preserves_payload_lookup() {
-        assert_rejected_collision_preserves_payload_lookup(false);
-    }
-
-    fn assert_rejected_collision_preserves_payload_lookup(rtx_collision: bool) {
-        use crate::format::Codec;
-
-        let mut config = CodecConfig::empty();
-        config.enable_vp8(true);
-        config.enable_vp9(true);
-        let vp9 = *config.iter().find(|p| p.spec.codec == Codec::Vp9).unwrap();
-        config.update_params(&[vp9], Direction::RecvOnly).unwrap();
-        let mut remote_vp8 = *config.iter().find(|p| p.spec.codec == Codec::Vp8).unwrap();
-        let occupied_pt = if rtx_collision {
-            remote_vp8.resend = vp9.resend;
-            vp9.resend.unwrap()
-        } else {
-            remote_vp8.pt = vp9.pt;
-            vp9.pt
-        };
-        assert_eq!(
-            main_payload_params(&config, occupied_pt)
-                .unwrap()
-                .spec
-                .codec,
-            Codec::Vp9
-        );
-
-        assert!(
-            config
-                .update_params(&[remote_vp8], Direction::RecvOnly)
-                .is_err()
-        );
-
-        // A rejected new m-line must not change decoding of established VP9 streams.
-        assert_eq!(
-            main_payload_params(&config, occupied_pt)
-                .unwrap()
-                .spec
-                .codec,
-            Codec::Vp9
-        );
-    }
-
-    #[test]
-    fn rejected_rtx_collision_preserves_payload_lookup() {
-        assert_rejected_collision_preserves_payload_lookup(true);
-    }
-
     fn keyed_session() -> Session {
         let mut session = Session::new(&RtcConfig::default());
         let crypto = crate::crypto::test_default_provider();
@@ -1762,7 +1756,11 @@ mod tests {
                 buf.extend_from_slice(&packet[..len]);
             }
             // Equal key material lets the local transmit context act as the peer.
-            let packet = session.srtp_tx.as_mut().unwrap().protect_rtcp(&buf);
+            let packet = session
+                .srtp_tx
+                .as_mut()
+                .unwrap()
+                .protect_rtcp(&buf, Vec::new());
             let mut readiness = Readiness::idle();
             session.handle_rtcp_receive(now, &packet, &mut readiness.wake());
             assert!(readiness.wants_events());
@@ -1788,7 +1786,7 @@ mod tests {
             .srtp_tx
             .as_mut()
             .unwrap()
-            .protect_rtcp(&[0x80, 201, 0, 1, 0, 0, 0, 1]);
+            .protect_rtcp(&[0x80, 201, 0, 1, 0, 0, 0, 1], Vec::new());
         let mut readiness = Readiness::idle();
         session.handle_rtcp_receive(Instant::now(), &packet, &mut readiness.wake());
         assert!(readiness.wants_events());
