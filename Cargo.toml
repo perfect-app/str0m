@@ -1,6 +1,6 @@
 [package]
 name = "str0m"
-version = "0.25.0"
+version = "0.26.0"
 authors = ["Martin Algesten <martin@algesten.se>", "Hugo Tunius <h@tunius.se>", "Davide Bertola <dade@dadeb.it>"]
 description = "WebRTC library in Sans-IO style"
 license = "MIT OR Apache-2.0"
@@ -39,21 +39,19 @@ exclude = ["crates/fuzz"]
 
 [workspace.dependencies]
 # Internal crates
-str0m = { version = "0.25.0", path = ".", default-features = false }
+str0m = { version = "0.26.0", path = ".", default-features = false }
 str0m-proto = { version = "0.8.0", path = "crates/proto", default-features = false }
-is = { version = "0.12.0", path = "crates/is", default-features = false }
-str0m-netem = { version = "0.5.0", path = "crates/netem" }
+is = { version = "0.12.1", path = "crates/is", default-features = false }
 str0m-aws-lc-rs = { version = "0.7.0", path = "crypto/aws-lc-rs" }
 str0m-rust-crypto = { version = "0.7.0", path = "crypto/rust-crypto" }
 str0m-openssl = { version = "0.7.0", path = "crypto/openssl" }
 str0m-apple-crypto = { version = "0.7.0", path = "crypto/apple-crypto" }
 str0m-wincrypto = { version = "0.9.0", path = "crypto/wincrypto" }
-_str0m_test = { path = "crates/_str0m_test" }
 
 # Core dependencies
 tracing = "0.1.37"
 fastrand = "2.0.1"
-sctp-proto = "0.10.8"
+sctp-proto = { version = "0.11.0", default-features = false }
 combine = "4.6.6"
 subtle = "2.0.0"
 arrayvec = "0.7.6"
@@ -62,6 +60,7 @@ dimpl = { version = "0.9.0", default-features = false }
 drv = { version = "0.4.3" }
 time = "0.3.47"
 base64ct = "1"
+memchr = "2.4.0"
 
 # Proto dependencies
 openssl = "0.10.78"
@@ -98,7 +97,13 @@ regex = "1.11.1"
 rand = "0.9.0"
 
 [features]
-default = ["aws-lc-rs", "examples"]
+default = ["aws-lc-rs", "examples", "sctp-rand", "fastrand"]
+# SCTP draws fall back to sctp-proto's own RNG when the crypto provider has no `secure_random`.
+# Without this feature such draws panic, so every value comes from the crypto provider.
+sctp-rand = ["sctp-proto/rand"]
+# Other random draws (ICE credentials, STUN transaction ids, SSRCs) fall back to fastrand when
+# the crypto provider has no `secure_random`. Without this feature such draws panic.
+fastrand = ["str0m-proto/fastrand"]
 aws-lc-rs = ["dep:str0m-aws-lc-rs"]
 rust-crypto = ["dep:str0m-rust-crypto"]
 openssl = ["dep:str0m-openssl"]
@@ -118,7 +123,7 @@ pii = ["str0m-proto/pii", "is/pii"]
 examples = ["rouille/rustls"]
 
 _internal_dont_use_log_stats = []
-_internal_test_exports = ["str0m-proto/_internal_test_exports", "is/_internal_test_exports"]
+_internal_test_exports = ["dep:fastrand", "str0m-proto/_internal_test_exports", "is/_internal_test_exports"]
 
 # Derives `drv::Input` (drv's memoization cache-key plumbing) on the public
 # identity types — Mid, Rid, Ssrc, Pt, SessionId, SeqNo, Direction, MediaKind,
@@ -129,7 +134,8 @@ drv = ["dep:drv"]
 
 [dependencies]
 tracing.workspace = true
-fastrand.workspace = true
+# Only the fuzz harness of `_internal_test_exports` draws from fastrand directly.
+fastrand = { workspace = true, optional = true }
 sctp-proto.workspace = true
 combine.workspace = true
 subtle.workspace = true
@@ -137,6 +143,7 @@ arrayvec.workspace = true
 serde.workspace = true
 time.workspace = true
 base64ct.workspace = true
+memchr.workspace = true
 
 # DTLS made for str0m (required dependency)
 dimpl.workspace = true
@@ -159,6 +166,9 @@ str0m-apple-crypto = { workspace = true, optional = true }
 str0m-wincrypto = { workspace = true, optional = true }
 
 [dev-dependencies]
+fastrand.workspace = true
+# Unit tests draw ids before any `Rtc` has installed a crypto provider's random source.
+str0m-proto = { workspace = true, features = ["fastrand"] }
 rouille.workspace = true
 str0m-rust-crypto.workspace = true
 tempfile.workspace = true
@@ -170,7 +180,6 @@ pcap-file.workspace = true
 regex.workspace = true
 rand.workspace = true
 
-# Package rename not supported with workspace inheritance
 netem = { package = "str0m-netem", version = "0.5.0", path = "crates/netem" }
 
 # dummy package that enables "_internal_test_exports"

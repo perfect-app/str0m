@@ -777,14 +777,18 @@ use rtp_::{Bitrate, DataSize};
 pub mod rtp {
     /// Feedback for RTP.
     pub mod rtcp {
-        pub use crate::rtp_::AppSpecificFeedback;
         pub use crate::rtp_::{Descriptions, ExtendedReport, Fir, Goodbye, Nack, Pli};
         pub use crate::rtp_::{Dlrr, NackEntry, ReceptionReport, ReportBlock};
         pub use crate::rtp_::{FirEntry, ReceiverReport, SenderInfo, SenderReport, Twcc};
         pub use crate::rtp_::{ReportList, Rrtr, Rtcp, Sdes, SdesType};
+
+        pub use crate::rtp_::SrReq;
+
+        pub use crate::rtp_::AppSpecificFeedback;
     }
     use self::rtcp::Rtcp;
 
+    pub mod dependency_descriptor;
     /// Video Layers Allocation RTP Header Extension
     pub mod vla;
     pub use crate::rtp_::{AbsCaptureTime, Chromaticity, ExtensionValues, HdrMetadata};
@@ -932,6 +936,7 @@ pub struct Rtc {
     peer_bytes_rx: u64,
     peer_bytes_tx: u64,
     change_counter: usize,
+    sdp_warned_app_reenable: bool,
     last_timeout_reason: Reason,
     crypto_provider: Arc<crate::crypto::CryptoProvider>,
     fingerprint_verification: bool,
@@ -1243,6 +1248,10 @@ impl Rtc {
             // this expect message.
             .expect("a crash earlier if no crypto provider was set");
 
+        // Before the session id, ICE credentials and SSRCs are drawn, so this provider's random
+        // source is the one they come from.
+        crypto::install_random(crypto_provider.secure_random);
+
         let session = Session::new(&config);
 
         // Capture before any partial moves of `config` below.
@@ -1252,6 +1261,13 @@ impl Rtc {
         let mut ice = IceAgent::with_hmac(local_creds, crypto_provider.sha1_hmac_provider);
         if config.ice_lite {
             ice.set_ice_lite(config.ice_lite);
+        }
+
+        if let Some(preference) = config.ice_local_preference {
+            let policy = preference.0;
+            ice.set_local_preference(move |candidate: &Candidate, same_kind| {
+                policy.calculate(candidate, same_kind)
+            });
         }
 
         if let Some(initial_stun_rto) = config.initial_stun_rto {
@@ -1280,6 +1296,9 @@ impl Rtc {
              Either provide a certificate via RtcConfig::set_dtls_cert or use a \
              crypto provider that supports certificate generation.",
             );
+
+        // Before any SCTP draw, so this provider's random source is the one sctp-proto uses.
+        sctp::install_random(crypto_provider.secure_random);
 
         let mut sctp = RtcSctp::new(*mtu.start(), config.sctp_max_message_size);
         if config.snap_enabled {
@@ -1314,6 +1333,7 @@ impl Rtc {
             peer_bytes_rx: 0,
             peer_bytes_tx: 0,
             change_counter: 0,
+            sdp_warned_app_reenable: false,
             last_timeout_reason: Reason::NotHappening,
             crypto_provider,
             fingerprint_verification: config.fingerprint_verification,
@@ -1365,6 +1385,35 @@ impl Rtc {
     /// ```
     pub fn disconnect(&mut self) {
         self.state = RtcState::Closed;
+    }
+
+    /// Hand back the buffer of a sent datagram for reuse.
+    ///
+    /// After sending a [`Transmit`](net::Transmit) from [`Output::Transmit`], pass it here.
+    /// The session keeps up to 32 buffers for later SRTP and SRTCP packets.
+    /// Reusing a buffer avoids an allocation when its capacity is sufficient.
+    ///
+    /// This is optional. A datagram that is never handed back is dropped as usual.
+    /// It changes no output and no timeout.
+    ///
+    /// ```
+    /// # use std::time::Instant;
+    /// # use str0m::{Rtc, Output};
+    /// let mut rtc = Rtc::new(Instant::now());
+    ///
+    /// while let Ok(output) = rtc.poll_output() {
+    ///     match output {
+    ///         Output::Transmit(t) => {
+    ///             // send t.contents on the socket, then
+    ///             rtc.recycle(t);
+    ///         }
+    ///         Output::Timeout(_) => break,
+    ///         Output::Event(_) => {}
+    ///     }
+    /// }
+    /// ```
+    pub fn recycle(&mut self, transmit: net::Transmit) {
+        self.session.recycle(transmit.contents.into());
     }
 
     /// Add a local ICE candidate. Local candidates are socket addresses the `Rtc` instance
@@ -1522,22 +1571,22 @@ impl Rtc {
     }
 
     fn init_dtls(&mut self, active: bool) -> Result<(), RtcError> {
-        if self.dtls.is_inited() {
+        let has_dtls_role = self.dtls.is_inited();
+        if has_dtls_role {
             return Ok(());
         }
 
-        debug!("DTLS setup is: {:?}", active);
         self.dtls.set_active(active);
 
-        // Initialize the DTLS state (client or server) before any operations
-        // This ensures internal state like random (client) or last_now (server) is initialized
-        self.dtls.handle_timeout(self.last_now)?;
+        self.dtls.start(self.last_now)?;
 
-        if active {
-            // Drive handshake by sending an empty packet to trigger ClientHello
-            let _ = self.dtls.handle_receive(&[]);
+        Ok(())
+    }
+
+    fn check_sctp_random(&self) -> Result<(), RtcError> {
+        if !self.sctp.is_inited() {
+            sctp::check_random()?;
         }
-
         Ok(())
     }
 
@@ -1547,6 +1596,10 @@ impl Rtc {
         sctp_init_data: Option<SctpInitData>,
         remote_max_message_size: Option<u32>,
     ) -> Result<(), RtcError> {
+        if self.session.app_disabled() {
+            return Ok(());
+        }
+
         // If we got an m=application line, ensure we have negotiated the
         // SCTP association with the other side.
         if self.sctp.is_inited() {
@@ -1673,6 +1726,10 @@ impl Rtc {
             }
         }
 
+        if self.state == RtcState::Alive && self.send_addr.is_some() {
+            self.dtls.maybe_start(true, self.last_now)?;
+        }
+
         // Handle DTLS timeout before polling output so any retransmit packets
         // queued by dimpl and the re-armed flight timer are picked up by the
         // poll loop below in the same iteration.
@@ -1704,16 +1761,10 @@ impl Rtc {
                     }
                 }
                 DtlsOutput::KeyingMaterial(km, profile) => {
-                    use config::KeyingMaterial;
-                    let km_bytes = km.as_ref().to_vec();
                     debug!("DTLS set SRTP keying material and profile: {}", profile);
                     let active = self.dtls.is_active().expect("DTLS must be inited by now");
-                    self.session.set_keying_material(
-                        KeyingMaterial::new(&km_bytes),
-                        &self.crypto_provider,
-                        profile,
-                        active,
-                    );
+                    self.session
+                        .set_keying_material(km, &self.crypto_provider, profile, active);
                 }
                 DtlsOutput::PeerCert(der) => {
                     debug!("DTLS verify remote fingerprint");
@@ -2180,6 +2231,8 @@ impl Rtc {
             ice,
             dtls,
             session,
+            state,
+            last_now,
             readiness,
             ..
         } = self;
@@ -2199,6 +2252,9 @@ impl Rtc {
             Dtls(dtls_packet) => {
                 // A failed receive can still change DTLS state and timers.
                 let _wake = readiness.wake();
+                if *state == RtcState::Alive {
+                    dtls.maybe_start(false, recv_time.max(*last_now))?;
+                }
                 dtls.handle_receive(dtls_packet)?;
             }
             Rtp(rtp) => session.handle_rtp_receive(recv_time, rtp, &mut readiness.wake()),
@@ -2341,6 +2397,35 @@ mod test {
         fn is_sync<T: Sync>(_t: T) {}
         is_send(Rtc::new(Instant::now()));
         is_sync(Rtc::new(Instant::now()));
+    }
+
+    #[test]
+    fn ice_local_preference() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let preference = Arc::new(AtomicU32::new(1000));
+        let policy_state = Arc::clone(&preference);
+        let config =
+            Rtc::builder().set_ice_local_preference(move |_: &Candidate, same_kind: usize| {
+                policy_state.load(Ordering::Relaxed) - same_kind as u32
+            });
+        let mut rtc = config.clone().build(Instant::now());
+        let mut other = config.build(Instant::now());
+
+        let a = Candidate::host("1.2.3.4:5000".parse().unwrap(), "udp").unwrap();
+        let b = Candidate::host("1.2.3.5:5000".parse().unwrap(), "udp").unwrap();
+
+        // type preference 126 (host), component 1
+        let prio_a = rtc.add_local_candidate(a).unwrap().prio();
+        assert_eq!(prio_a, (126 << 24) | (1000 << 8) | 255);
+
+        preference.store(2000, Ordering::Relaxed);
+        let prio_b = rtc.add_local_candidate(b.clone()).unwrap().prio();
+        assert_eq!(prio_b, (126 << 24) | (1999 << 8) | 255);
+        assert_eq!(
+            other.add_local_candidate(b).unwrap().prio(),
+            (126 << 24) | (2000 << 8) | 255
+        );
     }
 
     #[test]

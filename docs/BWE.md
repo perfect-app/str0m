@@ -53,8 +53,8 @@ connections with only audio negotiated.
 
 ### Application Limited Region (ALR)
 
-ALR occurs when your application sends **less than 65% of available
-capacity** – for example, during silence suppression in audio, or when
+ALR can occur when your application sends **less than 80% of the
+estimated bitrate** – for example, during silence suppression in audio, or when
 video is paused. This is important because:
 
 1. **Loss patterns differ**: During normal operation, loss indicates
@@ -103,6 +103,17 @@ and loss controllers, then combines their estimates to produce a final
 bandwidth estimate. This estimate is emitted to the application as an
 `Event::EgressBitrateEstimate` event and flows to the pacer control to
 adjust pacing and padding rates.
+
+A high RTT can indicate that packets are queuing at a bottleneck. If the
+current send rate keeps that queue full, lowering the target gives it a
+chance to drain.
+
+If corrected RTT exceeds 3 seconds, `RttBasedBackoff` reduces the send
+target by 20% at most once per second, subject to the bitrate limits. It
+subtracts time spent waiting at the receiver from each packet’s feedback
+RTT and uses the lowest value in the report. Between reports, only time
+up to the last packet sent contributes to corrected RTT. Normal delay-
+and loss-based control resumes when corrected RTT falls to 3 seconds or less.
 
 The estimator also manages the probe lifecycle, creating probe cluster
 configurations via `maybe_create_probe()` when bandwidth discovery is
@@ -211,11 +222,10 @@ operates in three states: Increase (estimate is growing), Hold (waiting
 after a decrease before increasing again), and Decrease (actively reducing
 due to overuse).
 
-When overuse is detected, the controller immediately drops the estimate to
-85% (`BETA` = 0.85) of the currently observed bitrate and transitions to
-Hold state. This multiplicative decrease provides rapid backoff from
-congestion—the 15% reduction is aggressive enough to quickly relieve queue
-buildup while conservative enough to avoid unnecessary underutilization.
+On a decrease, the controller takes 85% of the observed throughput and
+rounds to the nearest bit/s. If the result exceeds 5 kbit/s, it subtracts
+another 5 kbit/s to help drain queues at low rates. It caps the result at
+the current estimate, applies the configured bitrate bounds, and enters Hold.
 The controller remains in Hold state for a period before allowing increases
 again, implementing a guard time called TimeToReduceFurther (1 RTT clamped
 between 10-200ms). This waiting period ensures the network has time to
@@ -236,30 +246,24 @@ The resulting estimated bitrate flows back to the DelayController, which
 forwards it to the SendSideBandwidthEstimator for final bandwidth
 determination.
 
-### Acked Bitrate Estimator
+### Robust Throughput Estimator
 
-**Location:** `src/bwe/acked_bitrate_estimator.rs`
-**WebRTC:** `modules/congestion_controller/goog_cc/acknowledged_bitrate_estimator.cc`
+**Location:** `src/bwe/robust_throughput_estimator.rs`
+**WebRTC:** `modules/congestion_controller/goog_cc/robust_throughput_estimator.cc`
 
-Calculates the observed throughput by tracking acknowledged packets from
-TWCC reports within a sliding time window. The estimator uses different
-window sizes depending on initialization state: a 500ms window
-(`INITIAL_BITRATE_WINDOW`) for the first estimate to establish a stable
-baseline and avoid overreacting to startup transients, then switches to a
-150ms window (`BITRATE_WINDOW`) for subsequent estimates to provide faster
-response to changing network conditions.
+The estimator supplies acknowledged throughput to the delay and loss
+controllers. It keeps acknowledged TWCC packets in receive-time order and
+produces an estimate once it has 10 packets. After each report, it trims the
+oldest packets while the window exceeds 500 packets or 5 seconds, or while
+it exceeds both 20 packets and 1 second.
 
-The calculation employs Bayesian estimation to smooth results and handle
-variability, with special handling for small samples (less than 2000 bytes,
-`SMALL_SAMPLE_THRESHOLD`) where statistical noise could skew the
-estimate—small samples receive extra smoothing to prevent erratic jumps. To
-prevent unrealistic low values during sparse feedback periods (like
-silence suppression), it enforces a minimum estimate floor of 40 kbps
-(`ESTIMATE_FLOOR`).
-
-This instantaneous bitrate measurement serves as ground truth for both
-the DelayController and LossController, providing the "observed average"
-that rate control uses to calibrate its estimates and detect convergence.
+The receive rate excludes the first packet's bytes and replaces the largest
+interarrival gap with the second largest to reduce the impact of a delay
+spike. The send rate excludes the last sent packet's bytes and ignores send
+times older than the latest discarded send time. With at least 10 eligible
+send times, the estimator returns the lower of the send and receive rates.
+Otherwise it uses the receive rate alone. A receive timestamp more than
+1 second behind the newest in the window resets the estimator.
 
 ### Loss Controller
 
@@ -389,8 +393,8 @@ concepts are unified into this single value.
    Only active outside ALR (periodic ALR handles capacity discovery when
    application-limited). This addresses a deadlock scenario where AIMD
    recovery stalls: after network capacity is restored, AIMD is capped at
-   1.5× observed throughput while the application sends at 60-70% of
-   estimate—too high to trigger ALR (65% threshold) but too low for AIMD
+   1.5× observed throughput while the application sends at 80% or more of
+   estimate—too high to build ALR budget credit but too low for AIMD
    to make meaningful progress. The stagnation probe provides an escape
    mechanism by detecting prolonged lack of progress and actively testing
    for higher capacity. See the function documentation in `probe/control.rs`
@@ -530,7 +534,7 @@ takes the maximum), while the DelayController uses only the latest result.
 
 Detects when the application is sending significantly less than network
 capacity, operating in what's called the Application Limited Region. This
-state occurs when the application sends less than 65%
+state can occur when the application sends less than 80%
 (`bandwidth_usage_ratio`) of the estimated capacity, indicating the
 application rather than the network is the bottleneck.
 
@@ -542,7 +546,7 @@ implements a leaky bucket algorithm that smooths these bursts across the
 window, preventing temporary spikes from falsely indicating high
 utilization.
 
-The budget operates as a balance sheet: it increases over time at 65% of
+The budget operates as a balance sheet: it increases over time at 80% of
 the estimated bitrate (the target rate) and decreases when media packets
 are sent. When the application sends less than this target rate, budget
 accumulates (positive balance); when sending more, it depletes (negative
@@ -551,13 +555,16 @@ ranges from -1.0 (maximum overuse) through 0.0 (exactly at target) to 1.0
 (maximum underuse).
 
 State transitions use hysteresis thresholds to prevent rapid flapping. The
-detector enters ALR when the budget ratio exceeds 0.80
-(`start_budget_level_ratio`), indicating sustained low usage over the
-500ms window. It exits ALR when the ratio drops below 0.50
-(`stop_budget_level_ratio`), indicating increased utilization. The 30% gap
+detector enters ALR when the budget ratio exceeds 0.40
+(`start_budget_level_ratio`), indicating accumulated credit in the
+500ms budget. It exits ALR when the ratio drops below -0.60
+(`stop_budget_level_ratio`), indicating increased utilization. The 100 percentage point gap
 between these thresholds provides stability against oscillation—without
 hysteresis, small fluctuations near the boundary would cause rapid ALR
 entry/exit, disrupting probe scheduling and loss estimation.
+
+These defaults come from libwebrtc’s `WebRTC-ProbingScreenshareBwe` field trial,
+enabled by default since 2019.
 
 The SendSideBandwidthEstimator calls `on_media_sent()` for each media
 packet (excluding padding and probes), passing the packet size and
@@ -565,7 +572,7 @@ timestamp. While probing is available, application-supplied timeout inputs
 advance the same budget with zero media bytes after a 500ms idle interval, so
 complete silence can enter ALR without changing packet-driven updates during media.
 It also calls `set_estimated_bitrate()` whenever the bandwidth
-estimate changes, which adjusts the target rate to 65% of the new
+estimate changes, which adjusts the target rate to 80% of the new
 estimate. The ALR start time flows to both ProbeControl and LossController
 via `alr_start_time()`, providing context for probe gating decisions and
 loss-based estimation during application-limited operation.
@@ -825,7 +832,7 @@ transmission smoothing and padding generation respectively.
 - Arrival group formation rules
 - Probe bitrate estimation (send/recv rate calculation and ratio
   validation)
-- Acked bitrate estimation (Bayesian smoothing)
+- Robust throughput estimation from TWCC send and receive times
 - Loss-based estimation with ALR integration and link capacity tracking
 - ALR detection for probe scheduling and loss controller bounds
 
