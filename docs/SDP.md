@@ -40,6 +40,18 @@ SDP transformations belong in a separate crate. We do not intend to expose
 str0m's internal SDP parser or provide general per-m-line answer customization:
 codec parameters and other negotiated properties are shared across the session.
 
+## Application m-line and SCTP
+
+str0m accepts at most one `m=application` section for the lifetime of a session.
+When first negotiated, the section is either enabled or rejected. A section
+with port zero and a MID outside BUNDLE is rejected. It keeps its SDP position
+and SCTP stays disabled for the entire session.
+
+A later SDP description that tries to enable a rejected application section
+causes a warning once per session. Re-offering the same section leaves it
+rejected. A second application section or a change to the original section's
+MID or position is unsupported and causes negotiation to fail.
+
 ## MSID identity in offers and answers
 
 When a remote offer first creates an m-line, str0m normally copies its
@@ -141,13 +153,6 @@ anything else. It's as if we collectively pretend that SHOULD is a MUST, and imp
 
 str0m does this too. Sauce for the goose…
 
-### Conflicting payload mappings
-
-str0m keeps one locked payload mapping for the session. If a receiving remote
-requires a payload type already locked to another codec configuration, or changes
-a locked payload's PT or RTX association, negotiation returns an error. A
-sending-only remote proposes payload types, which str0m can remap as described above.
-
 ### TWCC feedback across m-lines
 
 str0m assumes `fb_transport_cc` is a per-PT capability shared across the
@@ -175,6 +180,7 @@ answer that narrows the `sendrecv`/`recvonly` PT list should also narrow what we
 consider valid to send on that m-line. In practice, browsers keep stable PT/codec
 sets for an existing m-line, and we have not seen a real interoperability problem
 from keeping the initial list.
+The negotiated codec parameters and RTP extension mappings are retained too.
 
 ### Side note about asymmetry
 

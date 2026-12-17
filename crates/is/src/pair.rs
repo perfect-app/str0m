@@ -50,6 +50,9 @@ pub struct CandidatePair {
     /// Last remote binding request.
     remote_binding_request_time: Option<Instant>,
 
+    /// Last remote binding request carrying USE-CANDIDATE.
+    remote_nomination_time: Option<Instant>,
+
     /// State of nomination for this candidate pair.
     nomination_state: NominationState,
 
@@ -160,6 +163,7 @@ impl CandidatePair {
             cached_next_attempt_time: Default::default(),
             remote_binding_requests: Default::default(),
             remote_binding_request_time: Default::default(),
+            remote_nomination_time: Default::default(),
             nomination_state: Default::default(),
             responses_received: 0,
             total_round_trip_time: Duration::ZERO,
@@ -225,6 +229,14 @@ impl CandidatePair {
         self.remote_binding_request_time
     }
 
+    pub fn record_remote_nomination(&mut self, now: Instant) {
+        self.remote_nomination_time = Some(now);
+    }
+
+    pub fn remote_nomination_time(&self) -> Option<Instant> {
+        self.remote_nomination_time
+    }
+
     pub fn is_ice_lite_alive(&self, now: Instant) -> bool {
         let Some(t) = self.remote_binding_request_time else {
             return true; // No timestamp yet = hasn't had a chance to fail
@@ -238,6 +250,9 @@ impl CandidatePair {
 
     pub fn nominate(&mut self, force_success: bool) {
         assert!(self.nomination_state == NominationState::None);
+        // A pair that is being kept alive has its next attempt cached up to max_rto ahead,
+        // which would keep the nomination from skipping the queue in next_binding_attempt.
+        self.cached_next_attempt_time = None;
         if force_success {
             self.nomination_state = NominationState::Success;
             debug!("Force success nominated pair {:?}", Pii(&self));
@@ -505,6 +520,7 @@ impl CandidatePair {
     pub(crate) fn copy_remote_binding_requests(&mut self, other: &CandidatePair) {
         self.remote_binding_requests = other.remote_binding_requests;
         self.remote_binding_request_time = other.remote_binding_request_time;
+        self.remote_nomination_time = other.remote_nomination_time;
 
         // ICE-lite pairs are validated by incoming requests. Preserve that
         // validation when a higher-priority candidate replaces the pair.
@@ -591,6 +607,26 @@ impl fmt::Debug for CandidatePair {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nominating_a_kept_alive_pair_skips_the_queue() {
+        let stun_timing = StunTiming::default();
+
+        let mut pair = CandidatePair::new(0, CandidateKind::Host, 0, CandidateKind::Host, 0);
+
+        let mut now = Instant::now();
+
+        let id = pair.new_attempt(now, &stun_timing, true);
+        now += Duration::from_millis(20);
+        pair.record_binding_response(now, id, 0);
+
+        let keepalive = pair.next_binding_attempt(now, &stun_timing);
+        assert!(keepalive > now);
+
+        pair.nominate(false);
+
+        assert!(pair.next_binding_attempt(now, &stun_timing) <= now);
+    }
 
     #[test]
     fn ice_timeout_after_established() {
