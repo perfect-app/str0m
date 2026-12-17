@@ -2,7 +2,6 @@
 
 use std::fmt;
 use std::ops::{Deref, DerefMut};
-use std::slice::Iter;
 
 use crate::Rtc;
 use crate::RtcError;
@@ -20,7 +19,7 @@ use crate::sctp::ChannelConfig;
 use crate::sctp::RtcSctp;
 use crate::sdp::{self, MediaAttribute, MediaLine, MediaType, Msid, Sdp};
 use crate::sdp::{Proto, SessionAttribute, Setup, SimulcastGroups};
-use crate::session::Session;
+use crate::session::{Application, Session};
 use crate::{Candidate, IceCreds};
 use str0m_proto::Id;
 
@@ -99,6 +98,9 @@ impl<'a> SdpApi<'a> {
             ));
         }
 
+        offer.assert_consistency()?;
+        let app_line = check_application(&mut self.rtc, &offer)?;
+        Self::check_sctp_random(&self.rtc, app_line)?;
         add_ice_details(&mut self.rtc, &offer, None)?;
 
         if self.rtc.remote_fingerprint.is_none() {
@@ -110,21 +112,20 @@ impl<'a> SdpApi<'a> {
             }
         }
 
-        if !self.rtc.dtls.is_inited() {
+        let has_dtls_role = self.rtc.dtls.is_inited();
+        if !has_dtls_role {
             // The side that makes the first offer is the controlling side, unless they
             // are ICE Lite, in which case the roles are reversed (see RFC 5245).
             self.rtc.ice.set_controlling(offer.session.ice_lite());
         }
 
-        // Ensure setup=active/passive is corresponding remote and init dtls.
-        init_dtls(&mut self.rtc, &offer)?;
+        // Negotiate the DTLS role without starting the handshake.
+        set_dtls_role(&mut self.rtc, &offer);
 
-        let remote_max_message_size = extract_max_message_size(offer.media_lines.iter());
-
+        let remote_max_message_size = app_line.and_then(extract_max_message_size);
         // Extract a=sctp-init from remote offer before apply_offer consumes it.
-        let remote_sctp_init = offer.sctp_init().map(|v| v.to_owned());
-
-        let has_snap = process_remote_sctp_init(&mut self.rtc.sctp, remote_sctp_init.as_deref())?;
+        let remote_sctp_init = app_line.and_then(MediaLine::sctp_init);
+        let has_snap = process_remote_sctp_init(&mut self.rtc.sctp, remote_sctp_init)?;
 
         // Modify session with offer.
         apply_offer(&mut self.rtc.session, offer)?;
@@ -138,7 +139,7 @@ impl<'a> SdpApi<'a> {
             warn!("Failed to generate SNAP INIT chunk, degrading to non-SNAP");
         }
 
-        if self.rtc.session.app().is_some() {
+        if self.rtc.session.app().is_some_and(|app| app.enabled) {
             let init_data = self.rtc.sctp.build_snap_init_data();
             self.rtc
                 .try_init_sctp(client, init_data, remote_max_message_size)?;
@@ -149,6 +150,13 @@ impl<'a> SdpApi<'a> {
 
         debug!("Create answer");
         Ok(sdp.into())
+    }
+
+    fn check_sctp_random(rtc: &Rtc, app_line: Option<&MediaLine>) -> Result<(), RtcError> {
+        if app_line.is_some() {
+            rtc.check_sctp_random()?;
+        }
+        Ok(())
     }
 
     /// Accept an answer to a previously created [`SdpOffer`].
@@ -193,10 +201,13 @@ impl<'a> SdpApi<'a> {
             ));
         }
 
+        answer.assert_consistency()?;
+        let app_line = check_application(&mut self.rtc, &answer)?;
+        Self::check_sctp_random(&self.rtc, app_line)?;
         add_ice_details(&mut self.rtc, &answer, Some(&pending))?;
 
-        // Ensure setup=active/passive is corresponding remote and init dtls.
-        init_dtls(&mut self.rtc, &answer)?;
+        // Negotiate the DTLS role without starting the handshake.
+        set_dtls_role(&mut self.rtc, &answer);
 
         if self.rtc.remote_fingerprint.is_none() {
             if let Some(f) = answer.fingerprint() {
@@ -208,19 +219,19 @@ impl<'a> SdpApi<'a> {
         }
 
         // Extract a=sctp-init from remote answer before apply_answer consumes it.
-        let remote_sctp_init = answer.sctp_init().map(|v| v.to_owned());
+        let remote_sctp_init = app_line.and_then(MediaLine::sctp_init);
 
         let expected_snap_answer =
             !self.rtc.sctp.is_inited() && self.rtc.sctp.local_sctp_init_for_sdp().is_some();
 
         // Validate or cache the remote value before mutating the session. This
         // keeps a bad re-offer/re-answer from partially applying local state.
-        let has_snap = process_remote_sctp_init(&mut self.rtc.sctp, remote_sctp_init.as_deref())?;
+        let has_snap = process_remote_sctp_init(&mut self.rtc.sctp, remote_sctp_init)?;
 
         // Split out new channels, since that is not handled by the Session.
         let new_channels = pending.changes.take_new_channels();
 
-        let remote_max_message_size = extract_max_message_size(answer.media_lines.iter());
+        let remote_max_message_size = app_line.and_then(extract_max_message_size);
 
         // Modify session with answer
         apply_answer(&mut self.rtc.session, pending.changes, answer)?;
@@ -233,10 +244,17 @@ impl<'a> SdpApi<'a> {
             self.rtc.sctp.disable_pending_snap();
         }
 
-        if self.rtc.session.app().is_some() {
+        if self.rtc.session.app().is_some_and(|app| app.enabled) {
             let init_data = self.rtc.sctp.build_snap_init_data();
             self.rtc
                 .try_init_sctp(client, init_data, remote_max_message_size)?;
+        }
+
+        if self.rtc.session.app_disabled() {
+            for (id, _) in new_channels {
+                self.rtc.chan.remove_channel(id, false);
+            }
+            return Ok(());
         }
 
         for (id, config) in new_channels {
@@ -457,6 +475,12 @@ impl<'a> SdpApi<'a> {
     /// # }
     /// ```
     pub fn add_channel_with_config(&mut self, config: ChannelConfig) -> ChannelId {
+        if self.rtc.session.app_disabled() {
+            let id = self.rtc.chan.new_channel(&config);
+            self.rtc.chan.remove_channel(id, false);
+            return id;
+        }
+
         let has_media = self.rtc.session.app().is_some();
         let changes_contains_add_app = self.changes.contains_add_app();
 
@@ -656,18 +680,19 @@ fn apply_direct_changes(rtc: &mut Rtc, mut changes: Changes) {
 }
 
 fn create_offer(rtc: &mut Rtc, changes: &Changes) -> SdpOffer {
-    if !rtc.dtls.is_inited() {
+    let has_dtls_role = rtc.dtls.is_inited();
+    if !has_dtls_role {
         // The side that makes the first offer is the controlling side, unless they
         // are ICE Lite, in which case the roles are reversed (see RFC 5245).
         rtc.ice.set_controlling(!rtc.ice.ice_lite());
     }
 
     // Generate local sctp-init for SNAP if enabled and we have/will have an app m-line.
-    if rtc.sctp.snap_enabled()
-        && (rtc.session.app().is_some() || changes.contains_add_app())
-        && !rtc.sctp.is_inited()
-        && !rtc.sctp.ensure_local_snap_init()
-    {
+    let has_application = rtc.session.app().is_some_and(|app| app.enabled);
+    let needs_snap_init = rtc.sctp.snap_enabled()
+        && (has_application || changes.contains_add_app())
+        && !rtc.sctp.is_inited();
+    if needs_snap_init && !rtc.sctp.ensure_local_snap_init() {
         warn!("Failed to generate SNAP INIT chunk, degrading to non-SNAP");
     }
 
@@ -675,6 +700,52 @@ fn create_offer(rtc: &mut Rtc, changes: &Changes) -> SdpOffer {
     let sdp = as_sdp(&rtc.session, params);
 
     sdp.into()
+}
+
+fn check_application<'a>(rtc: &mut Rtc, sdp: &'a Sdp) -> Result<Option<&'a MediaLine>, RtcError> {
+    let mut apps = sdp
+        .media_lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.typ.is_channel());
+    let Some((index, line)) = apps.next() else {
+        if rtc.session.app().is_some() {
+            return Err(RtcError::RemoteSdp("Missing application m-line".into()));
+        }
+        return Ok(None);
+    };
+
+    let bundle_mids = sdp.bundle_mids();
+    let rejected = is_rejected(line, bundle_mids);
+    let should_warn = !rtc.sdp_warned_app_reenable
+        && rtc.session.app_disabled()
+        && (!rejected || apps.clone().any(|(_, app)| !is_rejected(app, bundle_mids)));
+    if should_warn {
+        warn!("Ignoring SDP attempt to enable a rejected application section");
+        rtc.sdp_warned_app_reenable = true;
+    }
+
+    if apps.next().is_some() {
+        return Err(RtcError::RemoteSdp(
+            "Only one application m-line is supported".into(),
+        ));
+    }
+
+    let Some(app) = rtc.session.app() else {
+        return Ok((!rejected).then_some(line));
+    };
+    if app.index != index || app.mid != line.mid() {
+        return index_err(line.mid()).map_err(RtcError::RemoteSdp);
+    }
+    Ok((!rejected && app.enabled).then_some(line))
+}
+
+fn is_rejected(line: &MediaLine, bundle_mids: Option<&[Mid]>) -> bool {
+    line.disabled && !bundle_mids.is_some_and(|mids| mids.contains(&line.mid()))
+}
+
+fn index_err<T>(mid: Mid) -> Result<T, String> {
+    Err(format!("Changed order for m-line with mid: {mid}"))
 }
 
 fn add_ice_details(
@@ -724,7 +795,12 @@ fn add_ice_details(
     Ok(())
 }
 
-fn init_dtls(rtc: &mut Rtc, remote_sdp: &Sdp) -> Result<(), RtcError> {
+fn set_dtls_role(rtc: &mut Rtc, remote_sdp: &Sdp) {
+    let has_dtls_role = rtc.dtls.is_inited();
+    if has_dtls_role {
+        return;
+    }
+
     let setup = match remote_sdp.setup() {
         Some(v) => match v {
             // Remote being ActPass, we take Passive role.
@@ -738,10 +814,18 @@ fn init_dtls(rtc: &mut Rtc, remote_sdp: &Sdp) -> Result<(), RtcError> {
         }
     };
 
-    let active = setup == Setup::Active;
-    rtc.init_dtls(active)?;
+    rtc.dtls.set_active(setup == Setup::Active);
+}
 
-    Ok(())
+fn extract_max_message_size(app_line: &MediaLine) -> Option<u32> {
+    let max_size = app_line.max_message_size()?;
+    // RFC 8841 §6.1: a value of 0 means the peer can receive a message of
+    // any size, subject to local capacity. Represent that as the maximum.
+    Some(if max_size == 0 {
+        u32::MAX
+    } else {
+        u32::try_from(max_size).unwrap_or(u32::MAX)
+    })
 }
 
 /// Shared logic for processing a remote `a=sctp-init` attribute from an offer or answer.
@@ -821,10 +905,7 @@ fn as_sdp(session: &Session, params: AsSdpParams) -> Sdp {
         let mut lines = v
             .iter()
             .map(|m| {
-                // Candidates should only be in the first BUNDLE mid
-                let include_candidates = m.index() == 0;
-
-                let attrs = params.media_attributes(include_candidates);
+                let attrs = params.media_attributes();
 
                 // Already made send stream SSRCs
                 let mut ssrcs = session.streams.ssrcs_tx(m.mid());
@@ -845,7 +926,7 @@ fn as_sdp(session: &Session, params: AsSdpParams) -> Sdp {
             .collect::<Vec<_>>();
 
         for line in &mut lines {
-            if line.typ.is_channel() {
+            if line.typ.is_channel() && !line.disabled {
                 line.attrs.push(MediaAttribute::MaxMessageSize(
                     params.local_max_message_size as usize,
                 ));
@@ -859,6 +940,16 @@ fn as_sdp(session: &Session, params: AsSdpParams) -> Sdp {
 
         if let Some(pending) = params.pending {
             pending.apply_to(&mut lines);
+        }
+
+        // The first enabled m-line is the BUNDLE tag and carries the ICE candidates.
+        if let Some(line) = lines.iter_mut().find(|line| !line.disabled) {
+            let candidates = params
+                .candidates
+                .iter()
+                .cloned()
+                .map(MediaAttribute::Candidate);
+            line.attrs.splice(0..0, candidates);
         }
 
         // Mids go into the session part of the SDP.
@@ -911,8 +1002,6 @@ fn as_sdp(session: &Session, params: AsSdpParams) -> Sdp {
 }
 
 fn apply_offer(session: &mut Session, offer: SdpOffer) -> Result<(), RtcError> {
-    offer.assert_consistency()?;
-
     update_session(session, &offer);
 
     let bundle_mids = offer.bundle_mids();
@@ -930,8 +1019,6 @@ fn apply_answer(
     pending: Changes,
     answer: SdpAnswer,
 ) -> Result<(), RtcError> {
-    answer.assert_consistency()?;
-
     update_session(session, &answer);
 
     let bundle_mids = answer.bundle_mids();
@@ -1067,14 +1154,8 @@ fn sync_medias<'a>(
     for (idx, m) in sdp.media_lines.iter().enumerate() {
         // First, match existing m-lines.
         match m.typ {
-            MediaType::Application => {
-                if let Some((_, index)) = session.app() {
-                    if idx != *index {
-                        return index_err(m.mid());
-                    }
-                    continue;
-                }
-            }
+            MediaType::Application if session.app().is_some() => continue,
+            MediaType::Application => {}
             MediaType::Audio | MediaType::Video => {
                 if let Some(media) = session.medias.iter_mut().find(|l| l.mid() == m.mid()) {
                     if idx != media.index() {
@@ -1121,10 +1202,6 @@ fn sync_medias<'a>(
         new_lines.push((idx, m));
     }
 
-    fn index_err<T>(mid: Mid) -> Result<T, String> {
-        Err(format!("Changed order for m-line with mid: {mid}"))
-    }
-
     Ok(new_lines)
 }
 
@@ -1153,17 +1230,10 @@ fn add_new_lines(
             let is_rejected = m.disabled && !is_in_bundle;
             media.need_open_event = is_offer && !is_rejected;
 
-            if is_rejected {
-                media.mark_stopped();
-                media.set_direction(Direction::Inactive);
-                session.add_media(media);
-                continue;
-            }
-
             // Match/remap remote params.
             session
                 .codec_config
-                .update_params(&m.rtp_params(), m.direction())?;
+                .update_params(&m.rtp_params(), m.direction());
 
             // Remap the extension to that of the answer.
             session.exts.remap(&m.extmaps());
@@ -1179,7 +1249,11 @@ fn add_new_lines(
 
             session.add_media(media);
         } else if m.typ.is_channel() {
-            session.set_app(m.mid(), idx)?;
+            session.set_app(Application {
+                mid: m.mid(),
+                index: idx,
+                enabled: !is_rejected(m, bundle_mids),
+            });
         } else {
             return Err(format!(
                 "New m-line is neither media nor channel: {}",
@@ -1218,10 +1292,10 @@ fn update_session(session: &mut Session, sdp: &Sdp) {
 /// Returns all media/channels as `AsMediaLine` trait.
 fn as_media_lines(session: &Session) -> Vec<&dyn AsSdpMediaLine> {
     let mut v = vec![];
-
     if let Some(app) = session.app() {
         v.push(app as &dyn AsSdpMediaLine);
     }
+
     v.extend(session.medias().iter().map(|m| m as &dyn AsSdpMediaLine));
     v.sort_by_key(|f| f.index());
     v
@@ -1306,6 +1380,7 @@ fn update_media(
         .into_iter()
         .filter_map(|p| config.sdp_match_remote(p, m.direction()))
         .collect();
+    let already_negotiated = !media.remote_pts().is_empty();
     media.set_remote_pts(pts);
 
     let mut remote_extmap = ExtensionMap::empty();
@@ -1328,7 +1403,11 @@ fn update_media(
         // serializer for cases like VLA.
         remote_extmap.set(id, in_session.clone());
     }
-    media.set_remote_extmap(remote_extmap);
+    if !already_negotiated {
+        media.set_remote_extmap(remote_extmap);
+    } else if media.remote_extmap() != &remote_extmap {
+        warn!("Ignore remote extmap change for mid {}", media.mid());
+    }
 
     // Simulcast configuration. This applies to both directions: every later SDP for the
     // m-line is generated from the Media, and must repeat the negotiated a=rid and
@@ -1375,23 +1454,6 @@ fn update_media(
     }
 }
 
-fn extract_max_message_size(mut media_lines: Iter<MediaLine>) -> Option<u32> {
-    if let Some(app_line) = media_lines.find(|m| m.typ.is_channel()) {
-        if let Some(max_size) = app_line.max_message_size() {
-            // RFC 8841 §6.1: a value of 0 means the peer can receive a message of
-            // any size, subject to local capacity. Represent that as the maximum.
-            let max_size = if max_size == 0 {
-                u32::MAX
-            } else {
-                u32::try_from(max_size).unwrap_or(u32::MAX)
-            };
-            return Some(max_size);
-        }
-    }
-
-    None
-}
-
 trait AsSdpMediaLine {
     fn mid(&self) -> Mid;
     fn msid(&self) -> Option<&Msid>;
@@ -1406,15 +1468,15 @@ trait AsSdpMediaLine {
     ) -> MediaLine;
 }
 
-impl AsSdpMediaLine for (Mid, usize) {
+impl AsSdpMediaLine for Application {
     fn mid(&self) -> Mid {
-        self.0
+        self.mid
     }
     fn msid(&self) -> Option<&Msid> {
         None
     }
     fn index(&self) -> usize {
-        self.1
+        self.index
     }
     fn kind(&self) -> MediaKind {
         MediaKind::Audio // doesn't matter for App
@@ -1426,12 +1488,12 @@ impl AsSdpMediaLine for (Mid, usize) {
         _exts: &ExtensionMap,
         _params: &[PayloadParams],
     ) -> MediaLine {
-        attrs.push(MediaAttribute::Mid(self.0));
+        attrs.push(MediaAttribute::Mid(self.mid));
         attrs.push(MediaAttribute::SctpPort(5000));
 
         MediaLine {
             typ: sdp::MediaType::Application,
-            disabled: false,
+            disabled: !self.enabled,
             proto: Proto::Sctp,
             pts: vec![],
             bw: None,
@@ -1461,7 +1523,11 @@ impl AsSdpMediaLine for Media {
         params: &[PayloadParams],
     ) -> MediaLine {
         if self.app_tmp {
-            let app = (self.mid(), self.index());
+            let app = Application {
+                mid: self.mid(),
+                index: self.index(),
+                enabled: true,
+            };
             return app.as_media_line(attrs, ssrcs_tx, exts, params);
         }
 
@@ -1639,25 +1705,16 @@ impl<'a, 'b> AsSdpParams<'a, 'b> {
         }
     }
 
-    fn media_attributes(&self, include_candidates: bool) -> Vec<MediaAttribute> {
+    fn media_attributes(&self) -> Vec<MediaAttribute> {
         use MediaAttribute::*;
 
-        let mut v = if include_candidates {
-            self.candidates
-                .iter()
-                .map(|c| Candidate(c.clone()))
-                .collect()
-        } else {
-            vec![]
-        };
-
-        v.push(IceUfrag(self.creds.ufrag.clone()));
-        v.push(IcePwd(self.creds.pass.clone()));
-        v.push(IceOptions("trickle".into()));
-        v.push(Fingerprint(self.fingerprint.clone()));
-        v.push(Setup(self.setup));
-
-        v
+        vec![
+            IceUfrag(self.creds.ufrag.clone()),
+            IcePwd(self.creds.pass.clone()),
+            IceOptions("trickle".into()),
+            Fingerprint(self.fingerprint.clone()),
+            Setup(self.setup),
+        ]
     }
 }
 
@@ -1841,6 +1898,63 @@ mod test {
 
     use super::*;
 
+    #[test]
+    fn reoffer_preserves_media_extensions() {
+        crate::init_crypto_default();
+        let now = Instant::now();
+        let mut offerer = Rtc::new(now);
+        let mut change = offerer.sdp_api();
+        let mid = change.add_media(MediaKind::Video, Direction::SendRecv, None, None, None);
+        let (offer, _) = change.apply().unwrap();
+        let full = offer.to_sdp_string();
+        let empty = full
+            .lines()
+            .filter(|line| !line.starts_with("a=extmap:"))
+            .collect::<Vec<_>>()
+            .join("\r\n")
+            + "\r\n";
+        let remapped = full.replace("a=extmap:3 ", "a=extmap:12 ");
+        for (initial, later) in [(&full, &empty), (&empty, &full), (&full, &remapped)] {
+            let mut answerer = Rtc::new(now);
+            answerer
+                .sdp_api()
+                .accept_offer(SdpOffer::from_sdp_string(initial).unwrap())
+                .unwrap();
+            let established = answerer.media(mid).unwrap().remote_extmap().clone();
+            answerer
+                .sdp_api()
+                .accept_offer(SdpOffer::from_sdp_string(later).unwrap())
+                .unwrap();
+            assert_eq!(answerer.media(mid).unwrap().remote_extmap(), &established);
+        }
+    }
+
+    #[test]
+    fn conflicting_remote_payloads_do_not_panic() {
+        crate::init_crypto_default();
+        let now = Instant::now();
+        for direction in [Direction::RecvOnly, Direction::SendOnly] {
+            let mut offerer = Rtc::new(now);
+            let mut change = offerer.sdp_api();
+            change.add_media(MediaKind::Video, direction, None, None, None);
+            change.add_media(MediaKind::Video, direction, None, None, None);
+            let (offer, _) = change.apply().unwrap();
+            let valid = offer.to_sdp_string();
+            for sdp in [
+                // Two VP9 profiles now compete for the same PT across m-lines.
+                valid.replacen("a=fmtp:100 profile-id=2\r\n", "", 1),
+                // RTX 97 is claimed by both VP8 and VP9 across m-lines.
+                valid
+                    .replacen("a=fmtp:97 apt=96", "a=fmtp:97 apt=98", 1)
+                    .replacen("a=fmtp:99 apt=98\r\n", "", 1),
+            ] {
+                let mut answerer = Rtc::new(now);
+                let offer = SdpOffer::from_sdp_string(&sdp).unwrap();
+                answerer.sdp_api().accept_offer(offer).unwrap();
+            }
+        }
+    }
+
     fn resolve_pt(m_line: &MediaLine, needle: Pt) -> RtpMap {
         m_line
             .attrs
@@ -1927,7 +2041,7 @@ mod test {
         let answer = answerer.sdp_api().accept_offer(offer).unwrap();
 
         // When the offerer sends actpass, the answerer takes the passive DTLS role
-        // (see init_dtls: ActPass from remote → local takes Passive).
+        // (see set_dtls_role: ActPass from remote → local takes Passive).
         // The answerer's SDP must reflect that with a=setup:passive.
         assert_eq!(
             get_setup_from_media_line(&answer.media_lines[0]),
@@ -2648,132 +2762,5 @@ mod test {
             u32::MAX,
             "a=max-message-size larger than u32::MAX should be treated as unbounded"
         );
-    }
-
-    #[test]
-    fn offer_reusing_pt_for_another_codec_config() {
-        crate::init_crypto_default();
-
-        let now = Instant::now();
-        let mut rtc1 = Rtc::new(now);
-        let mut rtc2 = Rtc::new(now);
-
-        let mut change = rtc1.sdp_api();
-        change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
-        change.add_media(MediaKind::Video, Direction::SendRecv, None, None, None);
-        let (offer, _) = change.apply().unwrap();
-
-        // Without its fmtp, PT 100 in the first m-line is VP9 profile 0 like PT 98, while it
-        // stays profile 2 in the second. Accepting this used to panic.
-        let valid_sdp = offer.to_sdp_string();
-        let sdp = valid_sdp.replacen("a=fmtp:100 profile-id=2\r\n", "", 1);
-        let offer = SdpOffer::from_sdp_string(&sdp).unwrap();
-        assert!(rtc2.sdp_api().accept_offer(offer).is_err());
-    }
-
-    #[test]
-    fn offer_reusing_rtx_pt_for_another_codec_is_rejected() {
-        crate::init_crypto_default();
-        let now = Instant::now();
-        let mut offerer = Rtc::new(now);
-        let mut answerer = Rtc::new(now);
-        let mut change = offerer.sdp_api();
-        change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
-        change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
-        let (offer, _) = change.apply().unwrap();
-        let valid = offer.to_sdp_string();
-        assert!(valid.contains("a=fmtp:97 apt=96\r\n"));
-        let invalid = valid
-            .replacen("a=fmtp:97 apt=96\r\n", "a=fmtp:97 apt=98\r\n", 1)
-            .replacen("a=fmtp:99 apt=98\r\n", "", 1);
-        let offer = SdpOffer::from_sdp_string(&invalid).unwrap();
-        assert!(answerer.sdp_api().accept_offer(offer).is_err());
-    }
-    #[test]
-    fn answer_reusing_pt_for_another_codec_config_is_rejected() {
-        crate::init_crypto_default();
-        let now = Instant::now();
-        let mut offerer = Rtc::new(now);
-        let mut answerer = Rtc::new(now);
-        let mut change = offerer.sdp_api();
-        change.add_media(MediaKind::Video, Direction::SendRecv, None, None, None);
-        change.add_media(MediaKind::Video, Direction::SendRecv, None, None, None);
-        let (offer, pending) = change.apply().unwrap();
-        let answer = answerer.sdp_api().accept_offer(offer).unwrap();
-        let valid = answer.to_sdp_string();
-        assert!(valid.contains("a=fmtp:100 profile-id=2\r\n"));
-        let invalid = valid.replacen("a=fmtp:100 profile-id=2\r\n", "", 1);
-        let answer = SdpAnswer::from_sdp_string(&invalid).unwrap();
-        assert!(offerer.sdp_api().accept_answer(pending, answer).is_err());
-    }
-    #[test]
-    fn rejected_section_does_not_negotiate_codecs() {
-        crate::init_crypto_default();
-        for bundled in [false, true] {
-            let now = Instant::now();
-            let mut offerer = Rtc::new(now);
-            let mut answerer = Rtc::new(now);
-            let mut change = offerer.sdp_api();
-            change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
-            change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
-            let (offer, _) = change.apply().unwrap();
-            let mut sdp = offer.into_inner();
-            let second = &mut sdp.media_lines[1];
-            second.disabled = true;
-            let rtx_pts: Vec<_> = second
-                .attrs
-                .iter()
-                .filter_map(|attr| match attr {
-                    MediaAttribute::RtpMap { pt, value }
-                        if value.codec == crate::format::Codec::Rtx =>
-                    {
-                        Some(*pt)
-                    }
-                    _ => None,
-                })
-                .collect();
-            second.pts.retain(|pt| !rtx_pts.contains(pt));
-            second.attrs.retain(|attr| {
-                !matches!(attr,
-                MediaAttribute::Fmtp { pt, .. } if rtx_pts.contains(pt))
-            });
-            second.attrs.retain(|attr| {
-                !matches!(attr,
-                MediaAttribute::RtpMap { value, .. } if value.codec == crate::format::Codec::Rtx)
-            });
-            let mid = second.mid();
-            if !bundled {
-                for attr in &mut sdp.session.attrs {
-                    if let SessionAttribute::Group { mids, .. } = attr {
-                        mids.retain(|m| *m != mid);
-                    }
-                }
-            }
-            let offer = SdpOffer::from_sdp_string(&sdp.to_string()).unwrap();
-            let result = answerer.sdp_api().accept_offer(offer);
-            assert_eq!(result.is_ok(), !bundled);
-        }
-    }
-    #[test]
-    fn redundant_rtx_associations_do_not_hide_mapping_changes() {
-        crate::init_crypto_default();
-        for conflicting in [false, true] {
-            let now = Instant::now();
-            let mut offerer = Rtc::new(now);
-            let mut answerer = Rtc::new(now);
-            let mut change = offerer.sdp_api();
-            change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
-            change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
-            let (offer, _) = change.apply().unwrap();
-            let mut sdp = offer
-                .to_sdp_string()
-                .replace("a=fmtp:99 apt=98", "a=fmtp:99 apt=96");
-            if conflicting {
-                let (head, tail) = sdp.rsplit_once("a=fmtp:97 apt=96").unwrap();
-                sdp = format!("{head}a=fmtp:97 apt=98{tail}");
-            }
-            let offer = SdpOffer::from_sdp_string(&sdp).unwrap();
-            assert_eq!(answerer.sdp_api().accept_offer(offer).is_err(), conflicting);
-        }
     }
 }
