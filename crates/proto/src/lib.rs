@@ -20,6 +20,7 @@ pub use bandwidth::{Bitrate, DataSize};
 
 mod rng;
 pub use rng::{NonCryptographicRng, set_fill};
+pub use rng::{RngScope, rng_scope};
 
 mod pii;
 pub use pii::Pii;
