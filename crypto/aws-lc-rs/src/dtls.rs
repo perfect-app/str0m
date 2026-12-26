@@ -32,6 +32,7 @@ impl DtlsProvider for AwsLcRsDtlsProvider {
         now: Instant,
         dtls_version: DtlsVersion,
         mtu: Option<usize>,
+        rng_seed: Option<u64>,
     ) -> Result<Box<dyn DtlsInstance>, CryptoError> {
         let dimpl_cert = dimpl::DtlsCertificate {
             certificate: cert.certificate.clone(),
@@ -44,9 +45,10 @@ impl DtlsProvider for AwsLcRsDtlsProvider {
         if let Some(mtu) = mtu {
             builder = builder.mtu(mtu);
         }
-        if self.is_test() {
-            // We need the DTLS impl to be deterministic for the BWE tests.
-            builder = builder.dangerously_set_rng_seed(42);
+        // The BWE tests need a deterministic handshake; the test default keeps
+        // them reproducible. A caller-provided seed overrides it.
+        if let Some(seed) = rng_seed.or_else(|| self.is_test().then_some(42)) {
+            builder = builder.dangerously_set_rng_seed(seed);
         }
 
         let config = builder

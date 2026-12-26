@@ -747,6 +747,7 @@ impl DtlsProvider for OsslDtlsProvider {
         _now: Instant,
         dtls_version: DtlsVersion,
         mtu: Option<usize>,
+        _rng_seed: Option<u64>,
     ) -> Result<Box<dyn DtlsInstance>, CryptoError> {
         let mtu = mtu.unwrap_or(DATAGRAM_MTU_TARGET);
         match dtls_version {

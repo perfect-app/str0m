@@ -28,6 +28,7 @@ impl DtlsProvider for WinCryptoDtlsProvider {
         now: Instant,
         dtls_version: DtlsVersion,
         mtu: Option<usize>,
+        rng_seed: Option<u64>,
     ) -> Result<Box<dyn DtlsInstance>, CryptoError> {
         let dimpl_cert = DtlsCertificate {
             certificate: cert.certificate.clone(),
@@ -39,8 +40,10 @@ impl DtlsProvider for WinCryptoDtlsProvider {
         if let Some(mtu) = mtu {
             builder = builder.mtu(mtu);
         }
-        if self.is_test() {
-            builder = builder.dangerously_set_rng_seed(42);
+        // The BWE tests need a deterministic handshake; the test default keeps
+        // them reproducible. A caller-provided seed overrides it.
+        if let Some(seed) = rng_seed.or_else(|| self.is_test().then_some(42)) {
+            builder = builder.dangerously_set_rng_seed(seed);
         }
 
         let config = builder

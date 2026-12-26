@@ -179,12 +179,17 @@ pub trait DtlsProvider: CryptoSafe {
     ///
     /// mtu: Backends that can size their record layer according to the provided MTU should do so;
     /// backends that cannot ignore it. `None` means use the backend's default.
+    ///
+    /// rng_seed: Seeded backends make their non-cryptographic handshake randomness (client and
+    /// server random, retransmit jitter) deterministic from this value. `None` keeps the backend
+    /// default, which for dimpl backends is system randomness unless the test default applies.
     fn new_dtls(
         &self,
         cert: &DtlsCert,
         now: Instant,
         dtls_version: DtlsVersion,
         mtu: Option<usize>,
+        rng_seed: Option<u64>,
     ) -> Result<Box<dyn DtlsInstance>, CryptoError>;
 
     /// Whether the provider is used in a test context.

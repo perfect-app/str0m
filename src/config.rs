@@ -38,6 +38,7 @@ pub struct RtcConfig {
     pub(crate) fingerprint_verification: bool,
     pub(crate) ice_lite: bool,
     pub(crate) control_tie_breaker: Option<u64>,
+    pub(crate) dtls_rng_seed: Option<u64>,
     pub(crate) ice_local_preference: Option<IceLocalPreference>,
     pub(crate) initial_stun_rto: Option<Duration>,
     pub(crate) max_stun_rto: Option<Duration>,
@@ -174,6 +175,24 @@ impl RtcConfig {
     /// random per-session value.
     pub fn control_tie_breaker(&self) -> Option<u64> {
         self.control_tie_breaker
+    }
+
+    /// Set the seed behind the DTLS handshake's non-cryptographic randomness.
+    ///
+    /// dimpl's `Config::dangerously_set_rng_seed` drives the client random, server random and
+    /// retransmit jitter deterministically. Production keeps the backend default (system
+    /// randomness); this is for harnesses that need the handshake reproducible from a seed. The
+    /// ECDHE key pair still comes from the crypto backend's secure random, so the seed does not
+    /// make the full handshake byte-identical.
+    pub fn set_dtls_rng_seed(mut self, seed: u64) -> Self {
+        self.dtls_rng_seed = Some(seed);
+        self
+    }
+
+    /// The configured DTLS RNG seed, if set via [`Self::set_dtls_rng_seed()`].
+    /// `None` keeps the backend default.
+    pub fn dtls_rng_seed(&self) -> Option<u64> {
+        self.dtls_rng_seed
     }
 
     /// Set the policy that calculates local ICE candidate preference.
@@ -1000,6 +1019,7 @@ impl Default for RtcConfig {
             fingerprint_verification: true,
             ice_lite: false,
             control_tie_breaker: None,
+            dtls_rng_seed: None,
             ice_local_preference: None,
             initial_stun_rto: None,
             max_stun_rto: None,
@@ -1052,6 +1072,13 @@ mod tests {
         assert_eq!(RtcConfig::default().control_tie_breaker(), None);
         let config = RtcConfig::new().set_control_tie_breaker(42);
         assert_eq!(config.control_tie_breaker(), Some(42));
+    }
+
+    #[test]
+    fn dtls_rng_seed_round_trips() {
+        assert_eq!(RtcConfig::default().dtls_rng_seed(), None);
+        let config = RtcConfig::new().set_dtls_rng_seed(7);
+        assert_eq!(config.dtls_rng_seed(), Some(7));
     }
 
     #[test]

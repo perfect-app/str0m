@@ -62,9 +62,10 @@ impl Dtls {
         now: Instant,
         dtls_version: DtlsVersion,
         mtu: RangeInclusive<usize>,
+        rng_seed: Option<u64>,
     ) -> Result<Self, DtlsError> {
         let instance = dtls_provider
-            .new_dtls(cert, now, dtls_version, Some(*mtu.start()))
+            .new_dtls(cert, now, dtls_version, Some(*mtu.start()), rng_seed)
             .map_err(DtlsError::CryptoError)?;
 
         // Compute fingerprint from the certificate DER bytes
@@ -238,6 +239,10 @@ mod tests {
     use super::*;
 
     fn new_dtls(now: Instant, version: DtlsVersion) -> Dtls {
+        new_dtls_seeded(now, version, None)
+    }
+
+    fn new_dtls_seeded(now: Instant, version: DtlsVersion, rng_seed: Option<u64>) -> Dtls {
         let provider = crate::crypto::test_default_provider();
         let cert = provider.dtls_provider.generate_certificate().unwrap();
         Dtls::new(
@@ -247,6 +252,7 @@ mod tests {
             now,
             version,
             1200..=1500,
+            rng_seed,
         )
         .unwrap()
     }
@@ -335,5 +341,31 @@ mod tests {
         client.close().unwrap();
         let err = client.handle_input(data).unwrap_err();
         assert!(!is_would_block(&err));
+    }
+
+    #[test]
+    #[cfg(any(
+        feature = "aws-lc-rs",
+        feature = "rust-crypto",
+        feature = "openssl-dimpl",
+        feature = "wincrypto",
+        feature = "apple-crypto",
+    ))]
+    fn client_hello_reproduces_for_a_seed() {
+        fn client_hello(now: Instant, seed: u64) -> Vec<u8> {
+            let mut dtls = new_dtls_seeded(now, DtlsVersion::Dtls12, Some(seed));
+            dtls.set_active(true);
+            dtls.start(now).unwrap();
+            let mut buf = [0; 2048];
+            dtls.poll_output(&mut buf);
+            Vec::from(dtls.poll_packet().expect("client hello"))
+        }
+
+        let now = Instant::now();
+        // The client random (28 seeded bytes after the 4-byte gmt_unix_time) is
+        // the only random field in a ClientHello, so one seed reproduces the
+        // whole datagram and a different seed does not.
+        assert_ne!(client_hello(now, 1), client_hello(now, 2));
+        assert_eq!(client_hello(now, 1), client_hello(now, 1));
     }
 }
