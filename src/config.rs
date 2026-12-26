@@ -38,7 +38,7 @@ pub struct RtcConfig {
     pub(crate) fingerprint_verification: bool,
     pub(crate) ice_lite: bool,
     pub(crate) control_tie_breaker: Option<u64>,
-    pub(crate) dtls_rng_seed: Option<u64>,
+    pub(crate) rng_seed: Option<u64>,
     pub(crate) ice_local_preference: Option<IceLocalPreference>,
     pub(crate) initial_stun_rto: Option<Duration>,
     pub(crate) max_stun_rto: Option<Duration>,
@@ -177,22 +177,41 @@ impl RtcConfig {
         self.control_tie_breaker
     }
 
-    /// Set the seed behind the DTLS handshake's non-cryptographic randomness.
+    /// Set the seed behind the Rtc's non-cryptographic randomness.
     ///
-    /// dimpl's `Config::dangerously_set_rng_seed` drives the client random, server random and
-    /// retransmit jitter deterministically. Production keeps the backend default (system
-    /// randomness); this is for harnesses that need the handshake reproducible from a seed. The
-    /// ECDHE key pair still comes from the crypto backend's secure random, so the seed does not
-    /// make the full handshake byte-identical.
-    pub fn set_dtls_rng_seed(mut self, seed: u64) -> Self {
-        self.dtls_rng_seed = Some(seed);
+    /// The seed drives the DTLS handshake (dimpl's
+    /// `Config::dangerously_set_rng_seed`, which covers the client and server
+    /// randoms, retransmit jitter and, for the rust-crypto backend, the ECDHE
+    /// ephemeral key) and every other random value the Rtc draws outside SCTP:
+    /// ICE credentials, STUN transaction ids, the ICE role tie breaker, SSRCs,
+    /// CNAMEs, msids, mids and RTP sequence numbers.
+    ///
+    /// Production keeps the system CSPRNG; this is for harnesses that need an
+    /// `Rtc` reproducible from a seed. `None` (the default) leaves every draw on
+    /// its normal source, exactly as before.
+    pub fn set_rng_seed(mut self, seed: u64) -> Self {
+        self.rng_seed = Some(seed);
         self
     }
 
-    /// The configured DTLS RNG seed, if set via [`Self::set_dtls_rng_seed()`].
-    /// `None` keeps the backend default.
+    /// The configured RNG seed, if set via [`Self::set_rng_seed()`].
+    /// `None` keeps the normal sources.
+    pub fn rng_seed(&self) -> Option<u64> {
+        self.rng_seed
+    }
+
+    /// Set the seed behind the DTLS handshake's non-cryptographic randomness.
+    ///
+    /// Alias for [`Self::set_rng_seed()`]: the seed also covers the non-DTLS
+    /// draws listed there, so a reproducibility harness gets one knob for the
+    /// whole `Rtc`.
+    pub fn set_dtls_rng_seed(self, seed: u64) -> Self {
+        self.set_rng_seed(seed)
+    }
+
+    /// The configured RNG seed, if set. Alias for [`Self::rng_seed()`].
     pub fn dtls_rng_seed(&self) -> Option<u64> {
-        self.dtls_rng_seed
+        self.rng_seed
     }
 
     /// Set the policy that calculates local ICE candidate preference.
@@ -1019,7 +1038,7 @@ impl Default for RtcConfig {
             fingerprint_verification: true,
             ice_lite: false,
             control_tie_breaker: None,
-            dtls_rng_seed: None,
+            rng_seed: None,
             ice_local_preference: None,
             initial_stun_rto: None,
             max_stun_rto: None,
@@ -1079,6 +1098,10 @@ mod tests {
         assert_eq!(RtcConfig::default().dtls_rng_seed(), None);
         let config = RtcConfig::new().set_dtls_rng_seed(7);
         assert_eq!(config.dtls_rng_seed(), Some(7));
+        assert_eq!(config.rng_seed(), Some(7));
+        let config = RtcConfig::new().set_rng_seed(8);
+        assert_eq!(config.dtls_rng_seed(), Some(8));
+        assert_eq!(config.rng_seed(), Some(8));
     }
 
     #[test]

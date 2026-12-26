@@ -939,6 +939,9 @@ pub struct Rtc {
     sdp_warned_app_reenable: bool,
     last_timeout_reason: Reason,
     crypto_provider: Arc<crate::crypto::CryptoProvider>,
+    // The rng seed used to scope non-crypto draws and the DTLS handshake. `None`
+    // in production, which keeps the system CSPRNG on every draw.
+    rng_seed: Option<u64>,
     fingerprint_verification: bool,
     close_dtls_started: bool,
     // Signals which halves of the tree may need re-polling. Written locally by
@@ -1252,6 +1255,12 @@ impl Rtc {
         // source is the one they come from.
         crypto::install_random(crypto_provider.secure_random);
 
+        // A configured seed scopes every non-crypto draw the Rtc makes below
+        // (session id, ICE credentials and tie breaker now; SSRCs, STUN
+        // transaction ids and ids later) through a seeded generator.
+        let rng_seed = config.rng_seed;
+        let _rng_guard = rng_seed.map(str0m_proto::rng_scope);
+
         let session = Session::new(&config);
 
         // Capture before any partial moves of `config` below.
@@ -1316,7 +1325,7 @@ impl Rtc {
                 start,
                 config.dtls_version,
                 mtu,
-                config.dtls_rng_seed,
+                config.rng_seed,
             )
             .expect("DTLS to init without problem"),
             dtls_connected: false,
@@ -1337,6 +1346,7 @@ impl Rtc {
             sdp_warned_app_reenable: false,
             last_timeout_reason: Reason::NotHappening,
             crypto_provider,
+            rng_seed,
             fingerprint_verification: config.fingerprint_verification,
             close_dtls_started: false,
             readiness: Readiness::armed(),
@@ -1626,6 +1636,17 @@ impl Rtc {
         }
     }
 
+    /// Install the Rtc's rng seed for the current thread, when one is set.
+    ///
+    /// While the returned guard is alive, every [`str0m_proto::NonCryptographicRng`]
+    /// draw made on this thread through this `Rtc`'s components comes from that
+    /// seed. Production (`None`) returns `None` and leaves draws on their normal
+    /// source. Component construction and the change APIs call this when they
+    /// are about to draw ids.
+    pub(crate) fn rng_guard(&self) -> Option<str0m_proto::RngScope> {
+        self.rng_seed.map(str0m_proto::rng_scope)
+    }
+
     /// Poll the `Rtc` instance for output. Output can be three things, something to _Transmit_
     /// via a UDP socket (maybe via a TURN server). An _Event_, such as receiving media data,
     /// or a _Timeout_.
@@ -1642,6 +1663,9 @@ impl Rtc {
     ///
     /// See [`Rtc`] instance documentation for how this is expected to be used in a loop.
     pub fn poll_output(&mut self) -> Result<Output, RtcError> {
+        // Scope the non-crypto draws (STUN transaction ids, RTP sequence
+        // numbers, VP9 picture ids) to the configured seed for this poll.
+        let _rng_guard = self.rng_guard();
         // SCTP packets fed into DTLS require another pass. Loop here so a large
         // batch does not grow the stack with one recursive call per packet.
         let o = loop {
@@ -2083,6 +2107,9 @@ impl Rtc {
         if self.state == RtcState::Closed {
             return Ok(());
         }
+
+        // Scope the non-crypto draws to the configured seed for this input.
+        let _rng_guard = self.rng_guard();
 
         // The handlers below each arm their own `Wake`; nothing to do here.
         match input {

@@ -40,6 +40,9 @@ pub struct DirectApi<'a> {
     // methods below re-poll the tree while the `&self` readers do not — with no
     // per-method call to forget. See [`crate::poll`].
     rtc: RtcMut<'a>,
+    // Scopes the non-crypto draws (ids, SSRCs) this API makes to the Rtc's rng
+    // seed, when one is configured.
+    _rng: Option<str0m_proto::RngScope>,
 }
 
 impl<'a> DirectApi<'a> {
@@ -48,8 +51,10 @@ impl<'a> DirectApi<'a> {
     /// The `DirectApi` struct provides a high-level API for interacting with a WebRTC peer connection,
     /// and the `Rtc` instance provides low-level access to the underlying WebRTC functionality.
     pub fn new(rtc: &'a mut Rtc) -> Self {
+        let rng = rtc.rng_guard();
         DirectApi {
             rtc: RtcMut::new(rtc),
+            _rng: rng,
         }
     }
 

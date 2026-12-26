@@ -35,13 +35,18 @@ use crate::streams::{DEFAULT_RTX_CACHE_DURATION, DEFAULT_RTX_RATIO_CAP, Streams}
 pub struct SdpApi<'a> {
     // `RtcMut` arms the readiness on mutable deref only; see [`crate::poll`].
     rtc: RtcMut<'a>,
+    // Scopes the non-crypto draws (ids, SSRCs, ICE credentials) this API makes
+    // to the Rtc's rng seed, when one is configured.
+    _rng: Option<str0m_proto::RngScope>,
     changes: Changes,
 }
 
 impl<'a> SdpApi<'a> {
     pub(crate) fn new(rtc: &'a mut Rtc) -> Self {
+        let rng = rtc.rng_guard();
         SdpApi {
             rtc: RtcMut::new(rtc),
+            _rng: rng,
             changes: Changes::default(),
         }
     }
