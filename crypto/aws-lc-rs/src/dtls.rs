@@ -39,9 +39,11 @@ impl DtlsProvider for AwsLcRsDtlsProvider {
             private_key: cert.private_key.clone(),
         };
 
-        // Create a default dimpl Config with AWS-LC-RS crypto provider
+        // Create a dimpl Config pinned to the AWS-LC-RS crypto provider.
         // ICE verifies return routability before DTLS, making server cookies redundant.
-        let mut builder = dimpl::Config::builder().use_server_cookie(false);
+        let mut builder = dimpl::Config::builder()
+            .with_crypto_provider(dimpl::crypto::aws_lc_rs::default_provider())
+            .use_server_cookie(false);
         if let Some(mtu) = mtu {
             builder = builder.mtu(mtu);
         }
