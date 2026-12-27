@@ -343,9 +343,12 @@ impl Streams {
     }
 
     pub(crate) fn local_sender_ssrcs(&self) -> Vec<Ssrc> {
-        self.streams_tx
-            .values()
-            .flat_map(|s| std::iter::once(s.ssrc()).chain(s.rtx()))
+        tx_ssrcs(&self.streams_tx)
+            .into_iter()
+            .flat_map(|ssrc| {
+                let s = self.streams_tx.get(&ssrc).expect("known ssrc");
+                std::iter::once(s.ssrc()).chain(s.rtx())
+            })
             .collect()
     }
 
@@ -407,7 +410,7 @@ impl Streams {
     }
 
     pub(crate) fn paused_at(&self) -> Option<Instant> {
-        self.streams_rx.values().find_map(|s| s.paused_at())
+        self.streams_rx.values().filter_map(|s| s.paused_at()).min()
     }
 
     pub(crate) fn send_stream(&self) -> Option<Instant> {
@@ -495,37 +498,52 @@ impl Streams {
     }
 
     pub(crate) fn poll_keyframe_request(&mut self) -> Option<KeyframeRequest> {
-        self.streams_tx.values_mut().find_map(|s| {
-            let kind = s.poll_keyframe_request()?;
-            Some(KeyframeRequest {
-                mid: s.mid(),
-                rid: s.rid(),
-                kind,
-            })
-        })
+        for ssrc in tx_ssrcs(&self.streams_tx) {
+            let s = self.streams_tx.get_mut(&ssrc).expect("known ssrc");
+            if let Some(kind) = s.poll_keyframe_request() {
+                return Some(KeyframeRequest {
+                    mid: s.mid(),
+                    rid: s.rid(),
+                    kind,
+                });
+            }
+        }
+        None
     }
 
     pub(crate) fn poll_sender_feedback(&mut self) -> Option<SenderFeedback> {
-        self.streams_rx.values_mut().find_map(|s| {
-            let (sender_info, at) = s.poll_sender_info()?;
-
-            Some(SenderFeedback {
-                mid: s.mid(),
-                rid: s.rid(),
-                received_at: at,
-                sender_info,
-            })
-        })
+        for ssrc in rx_ssrcs(&self.streams_rx) {
+            let s = self.streams_rx.get_mut(&ssrc).expect("known ssrc");
+            if let Some((sender_info, at)) = s.poll_sender_info() {
+                return Some(SenderFeedback {
+                    mid: s.mid(),
+                    rid: s.rid(),
+                    received_at: at,
+                    sender_info,
+                });
+            }
+        }
+        None
     }
 
     pub(crate) fn poll_remb_request(&mut self) -> Option<(Mid, Bitrate)> {
-        self.streams_tx
-            .values_mut()
-            .find_map(|s| s.poll_remb_request().map(|b| (s.mid(), b)))
+        for ssrc in tx_ssrcs(&self.streams_tx) {
+            let s = self.streams_tx.get_mut(&ssrc).expect("known ssrc");
+            if let Some(bitrate) = s.poll_remb_request() {
+                return Some((s.mid(), bitrate));
+            }
+        }
+        None
     }
 
     pub(crate) fn poll_stream_paused(&mut self) -> Option<StreamPaused> {
-        self.streams_rx.values_mut().find_map(|s| s.poll_paused())
+        for ssrc in rx_ssrcs(&self.streams_rx) {
+            let s = self.streams_rx.get_mut(&ssrc).expect("known ssrc");
+            if let Some(paused) = s.poll_paused() {
+                return Some(paused);
+            }
+        }
+        None
     }
 
     pub(crate) fn has_stream_rx(&self, ssrc: Ssrc) -> bool {
@@ -559,10 +577,13 @@ impl Streams {
     }
 
     pub(crate) fn ssrcs_tx(&self, mid: Mid) -> Vec<(Ssrc, Option<Ssrc>)> {
-        self.streams_tx
-            .values()
-            .filter(|s| s.mid() == mid)
-            .map(|s| (s.ssrc(), s.rtx()))
+        tx_ssrcs(&self.streams_tx)
+            .into_iter()
+            .filter(|ssrc| self.streams_tx.get(ssrc).is_some_and(|s| s.mid() == mid))
+            .map(|ssrc| {
+                let s = self.streams_tx.get(&ssrc).expect("known ssrc");
+                (s.ssrc(), s.rtx())
+            })
             .collect()
     }
 
