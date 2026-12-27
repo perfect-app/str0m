@@ -1546,6 +1546,17 @@ mod test {
             99.into()
         );
 
+        // Re-declaring an SSRC that already exists is a no-op: it must not become
+        // the newest stream on the midrid.
+        streams.declare_stream_tx(42.into(), None, MidRid("vid".into(), None));
+        assert_eq!(
+            streams
+                .stream_tx_by_midrid(MidRid("vid".into(), None))
+                .unwrap()
+                .ssrc(),
+            99.into()
+        );
+
         assert!(streams.remove_stream_tx(42.into()));
         assert!(streams.stream_tx(&99.into()).is_some());
         assert_eq!(

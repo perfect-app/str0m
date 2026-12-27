@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::{self};
 use std::sync::Arc;
@@ -197,12 +198,6 @@ impl Streams {
         }
     }
 
-    fn bump_declared(&mut self) -> u64 {
-        let n = self.next_declared;
-        self.next_declared += 1;
-        n
-    }
-
     pub(crate) fn map_dynamic_by_rid(
         &mut self,
         now: Instant,
@@ -335,13 +330,21 @@ impl Streams {
         midrid: MidRid,
         suppress_nack: bool,
     ) -> &mut StreamRx {
-        let declared = self.bump_declared();
-        let stream = self
-            .streams_rx
-            .entry(ssrc)
-            .or_insert_with(|| StreamRx::new(ssrc, midrid, suppress_nack, self.pause_threshold));
-
-        stream.declared = declared;
+        let stream = match self.streams_rx.entry(ssrc) {
+            Entry::Occupied(occupied) => occupied.into_mut(),
+            Entry::Vacant(vacant) => {
+                let declared = self.next_declared;
+                self.next_declared += 1;
+                let stream = vacant.insert(StreamRx::new(
+                    ssrc,
+                    midrid,
+                    suppress_nack,
+                    self.pause_threshold,
+                ));
+                stream.declared = declared;
+                stream
+            }
+        };
 
         if let Some(rtx) = rtx {
             stream.maybe_reset_rtx(rtx);
@@ -365,13 +368,22 @@ impl Streams {
         rtx: Option<Ssrc>,
         midrid: MidRid,
     ) -> &mut StreamTx {
-        let declared = self.bump_declared();
-        let stream = self
-            .streams_tx
-            .entry(ssrc)
-            .or_insert_with(|| StreamTx::new(ssrc, rtx, midrid, self.enable_stats, self.mtu_warn));
-        stream.declared = declared;
-        stream
+        match self.streams_tx.entry(ssrc) {
+            Entry::Occupied(occupied) => occupied.into_mut(),
+            Entry::Vacant(vacant) => {
+                let declared = self.next_declared;
+                self.next_declared += 1;
+                let stream = vacant.insert(StreamTx::new(
+                    ssrc,
+                    rtx,
+                    midrid,
+                    self.enable_stats,
+                    self.mtu_warn,
+                ));
+                stream.declared = declared;
+                stream
+            }
+        }
     }
 
     pub fn remove_stream_tx(&mut self, ssrc: Ssrc) -> bool {
