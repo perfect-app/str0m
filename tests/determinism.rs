@@ -102,31 +102,27 @@ fn collect(seed: u64, start: Instant, cert: &DtlsCert) -> Result<Vec<Vec<u8>>, R
     let mut connected = false;
     let mut writes = 0;
 
-    for i in 0..600 {
+    // Run well past the 5 s audio RTCP interval so the Sender Report and
+    // Receiver Report are exercised, not just the media datagrams. The reports
+    // carry the reporter SSRC and the NTP time; both must reproduce from the
+    // seed rather than the process hash order or the wall clock.
+    for i in 0..400 {
         step(&mut l, &mut r, now, &mut captures)?;
         step(&mut r, &mut l, now, &mut captures)?;
 
         connected |= l.is_connected() || r.is_connected();
 
-        // Media only once connected; keep it under the 5s first audio RTCP
-        // report window so no Sender Report leaks the wall clock.
-        if connected && writes < 5 {
+        if connected {
             let time = Duration::from_millis(i as u64 * 20).into();
             l.writer(mid).unwrap().write(pt, now, time, data.clone())?;
             writes += 1;
         }
 
         now += Duration::from_millis(20);
-
-        if connected && writes >= 5 {
-            step(&mut l, &mut r, now, &mut captures)?;
-            step(&mut r, &mut l, now, &mut captures)?;
-            break;
-        }
     }
 
     assert!(connected, "pair did not connect");
-    assert!(writes >= 5, "media was not written");
+    assert!(writes >= 100, "media was not written");
 
     Ok(captures)
 }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt::{self};
 use std::sync::Arc;
 use std::time::Duration;
@@ -124,7 +124,7 @@ impl RtpPacket {
 #[derive(Debug)]
 pub(crate) struct Streams {
     /// All incoming encoded streams.
-    streams_rx: BTreeMap<Ssrc, StreamRx>,
+    streams_rx: HashMap<Ssrc, StreamRx>,
 
     /// Each incoming SSRC is mapped to a Mid/Ssrc. The Ssrc in the value is for the case
     /// where the incoming SSRC is for an RTX and we want the "main".
@@ -134,7 +134,7 @@ pub(crate) struct Streams {
     last_rx_lookup_cleanup: Instant,
 
     /// All outgoing encoded streams.
-    streams_tx: BTreeMap<Ssrc, StreamTx>,
+    streams_tx: HashMap<Ssrc, StreamTx>,
 
     /// Non-media padding source. Its sequence counter survives media changes.
     probe_tx: StreamTx,
@@ -438,13 +438,15 @@ impl Streams {
         let StreamTimeoutConfig { codecs, intervals } = config;
 
         self.mids_to_report.clear(); // Clear for checking StreamRx.
-        for stream in self.streams_rx.values() {
+        for ssrc in rx_ssrcs(&self.streams_rx) {
+            let stream = self.streams_rx.get(&ssrc).expect("known ssrc");
             if stream.need_rr(now, intervals) {
                 self.mids_to_report.push(stream.mid());
             }
         }
 
-        for stream in self.streams_rx.values_mut() {
+        for ssrc in rx_ssrcs(&self.streams_rx) {
+            let stream = self.streams_rx.get_mut(&ssrc).expect("known ssrc");
             stream.maybe_create_keyframe_request(sender_ssrc, feedback);
             stream.maybe_create_remb_request(sender_ssrc, feedback);
 
@@ -461,13 +463,15 @@ impl Streams {
         }
 
         self.mids_to_report.clear(); // start over for StreamTx.
-        for stream in self.streams_tx.values() {
+        for ssrc in tx_ssrcs(&self.streams_tx) {
+            let stream = self.streams_tx.get(&ssrc).expect("known ssrc");
             if stream.need_sr(now, intervals) {
                 self.mids_to_report.push(stream.mid());
             }
         }
 
-        for stream in self.streams_tx.values_mut() {
+        for ssrc in tx_ssrcs(&self.streams_tx) {
+            let stream = self.streams_tx.get_mut(&ssrc).expect("known ssrc");
             let mid = stream.mid();
 
             // All StreamTx belonging to the same Mid are reported together.
@@ -768,6 +772,22 @@ impl Streams {
     fn rx_lookup_at(&self) -> Instant {
         self.last_rx_lookup_cleanup + RX_LOOKUP_CLEANUP_INTERVAL
     }
+}
+
+/// The receive-stream SSRCs in a stable order, so RTCP reports and NACKs are
+/// generated in the same sequence on every run regardless of map hashing.
+fn rx_ssrcs(map: &HashMap<Ssrc, StreamRx>) -> Vec<Ssrc> {
+    let mut ssrcs: Vec<Ssrc> = map.keys().copied().collect();
+    ssrcs.sort_unstable();
+    ssrcs
+}
+
+/// The send-stream SSRCs in a stable order, so Sender Reports are generated in
+/// the same sequence on every run regardless of map hashing.
+fn tx_ssrcs(map: &HashMap<Ssrc, StreamTx>) -> Vec<Ssrc> {
+    let mut ssrcs: Vec<Ssrc> = map.keys().copied().collect();
+    ssrcs.sort_unstable();
+    ssrcs
 }
 
 impl fmt::Debug for RtpPacket {
