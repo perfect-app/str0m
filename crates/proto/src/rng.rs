@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Install the random fill behind [`NonCryptographicRng`].
 ///
@@ -21,36 +21,54 @@ pub fn set_fill(fill: fn(&mut [u8])) -> bool {
 static FILL: OnceLock<fn(&mut [u8])> = OnceLock::new();
 
 thread_local! {
-    // A seeded override installed for the duration of one `Rtc` operation. While
-    // present, every `NonCryptographicRng` draw comes from it instead of the
-    // process-wide fill. `Rtc` installs it only when a seed is configured.
-    static SCOPED: RefCell<Option<fastrand::Rng>> = const { RefCell::new(None) };
+    // The seeded generator active for the current thread's operation. Holds a
+    // `SeededRng` handle owned by the `Rtc` being driven; draws advance that
+    // generator in place. `Rtc` installs it only when a seed is configured.
+    static SCOPED: RefCell<Option<SeededRng>> = const { RefCell::new(None) };
 }
 
-/// A guard holding the previous scoped generator while a seeded one is active.
-pub struct RngScope(Option<fastrand::Rng>);
+/// State of a seeded non-crypto RNG, owned by an `Rtc`.
+///
+/// The generator is seeded once from the configured seed and advanced by every
+/// draw, so an `Rtc`'s random sequence continues across its operations instead
+/// of restarting on each one. Every `Rtc` owns its own state; the install only
+/// points the current thread at the one being driven, so two `Rtc`s on one
+/// thread keep independent sequences that depend on their own seed and call
+/// history.
+#[derive(Clone, Debug)]
+pub struct SeededRng(Arc<Mutex<fastrand::Rng>>);
 
-impl Drop for RngScope {
+impl SeededRng {
+    /// Create a generator seeded from `seed`.
+    pub fn new(seed: u64) -> Self {
+        SeededRng(Arc::new(Mutex::new(fastrand::Rng::with_seed(seed))))
+    }
+}
+
+/// A guard installing a [`SeededRng`] for the current thread until it drops.
+pub struct SeededScope(Option<SeededRng>);
+
+impl Drop for SeededScope {
     fn drop(&mut self) {
         SCOPED.with(|slot| *slot.borrow_mut() = self.0.take());
     }
 }
 
-/// Install a generator seeded from `seed` for the current thread.
+/// Install `rng` for the current thread until the returned guard drops.
 ///
-/// Draws made through [`NonCryptographicRng`] while the returned guard is alive
-/// come from that generator. Drop the guard to restore the previous scope (or
-/// none). `Rtc` uses this internally when a rng seed is configured; applications
-/// normally never call it directly.
-pub fn rng_scope(seed: u64) -> RngScope {
-    let prev = SCOPED.with(|slot| slot.replace(Some(fastrand::Rng::with_seed(seed))));
-    RngScope(prev)
+/// Draws made through [`NonCryptographicRng`] while the guard is alive advance
+/// `rng`. Drop the guard to restore the previous scope. `Rtc` uses this to make
+/// its non-crypto draws reproducible from a seed; applications normally never
+/// call it directly.
+pub fn seeded_scope(rng: &SeededRng) -> SeededScope {
+    let prev = SCOPED.with(|slot| slot.replace(Some(rng.clone())));
+    SeededScope(prev)
 }
 
 /// Source of str0m's random values.
 ///
 /// Draws come from the fill installed with [`set_fill`], or from a seeded
-/// generator installed with [`rng_scope`] on the current thread. That fill is
+/// generator installed with [`seeded_scope`] on the current thread. That fill is
 /// cryptographically secure when it comes from a crypto provider. Without a
 /// fill, draws come from fastrand, which is not.
 pub struct NonCryptographicRng;
@@ -106,15 +124,12 @@ impl NonCryptographicRng {
 /// Fill from the scoped generator, returning whether one was installed.
 #[inline(always)]
 fn scoped_fill(buf: &mut [u8]) -> bool {
-    SCOPED.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        match slot.as_mut() {
-            Some(rng) => {
-                rng.fill(buf);
-                true
-            }
-            None => false,
+    SCOPED.with(|slot| match slot.borrow().as_ref() {
+        Some(rng) => {
+            rng.0.lock().unwrap().fill(buf);
+            true
         }
+        None => false,
     })
 }
 
@@ -143,33 +158,67 @@ mod test {
     }
 
     #[test]
-    fn a_seed_reproduces_draws() {
+    fn a_seed_reproduces_draws_and_advances_across_scopes() {
+        let rng = SeededRng::new(42);
         let first = {
-            let _guard = rng_scope(42);
-            (
-                NonCryptographicRng::u32(),
-                NonCryptographicRng::u64(),
-                NonCryptographicRng::u16(),
-            )
+            let _guard = seeded_scope(&rng);
+            (NonCryptographicRng::u32(), NonCryptographicRng::u64())
         };
         let second = {
-            let _guard = rng_scope(42);
-            (
-                NonCryptographicRng::u32(),
-                NonCryptographicRng::u64(),
-                NonCryptographicRng::u16(),
-            )
+            let _guard = seeded_scope(&rng);
+            (NonCryptographicRng::u32(), NonCryptographicRng::u64())
         };
-        let other = {
-            let _guard = rng_scope(43);
-            (
-                NonCryptographicRng::u32(),
-                NonCryptographicRng::u64(),
-                NonCryptographicRng::u16(),
-            )
+        // Distinct operations continue the sequence instead of repeating it.
+        assert_ne!(first, second);
+
+        // A fresh generator with the same seed reproduces the same sequence.
+        let other = SeededRng::new(42);
+        let first_other = {
+            let _guard = seeded_scope(&other);
+            (NonCryptographicRng::u32(), NonCryptographicRng::u64())
         };
-        assert_eq!(first, second);
-        assert_ne!(first, other);
+        assert_eq!(first, first_other);
+
+        // A different seed diverges.
+        let diff = SeededRng::new(43);
+        let first_diff = {
+            let _guard = seeded_scope(&diff);
+            (NonCryptographicRng::u32(), NonCryptographicRng::u64())
+        };
+        assert_ne!(first, first_diff);
+    }
+
+    #[test]
+    fn interleaving_does_not_perturb_sequences() {
+        // Two generators for the same seed and draw pattern produce the same
+        // sequence even when an unrelated generator is interleaved between the
+        // draws on the same thread.
+        let a = SeededRng::new(7);
+        let noise = SeededRng::new(99);
+
+        let (a_first, a_second) = {
+            let _ga = seeded_scope(&a);
+            let first = NonCryptographicRng::u64();
+            {
+                let _gn = seeded_scope(&noise);
+                let _ = NonCryptographicRng::u64();
+            }
+            (first, NonCryptographicRng::u64())
+        };
+
+        let b = SeededRng::new(7);
+        let (b_first, b_second) = {
+            let _gb = seeded_scope(&b);
+            (NonCryptographicRng::u64(), NonCryptographicRng::u64())
+        };
+        assert_eq!((a_first, a_second), (b_first, b_second));
+
+        // A different seed draws a different first value.
+        let c_first = {
+            let _gc = seeded_scope(&SeededRng::new(8));
+            NonCryptographicRng::u64()
+        };
+        assert_ne!(a_first, c_first);
     }
 
     #[cfg(not(feature = "fastrand"))]
