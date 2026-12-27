@@ -2,7 +2,6 @@
 
 use combine::{EasyParser, Parser};
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::fmt::{self};
 use std::ops::Deref;
 
@@ -101,16 +100,19 @@ impl Sdp {
     }
 
     pub(crate) fn ice_candidates(&self) -> impl Iterator<Item = &Candidate> {
-        let mut candidates: HashSet<&Candidate> = HashSet::new();
-
-        // Session level ice candidates.
-        candidates.extend(self.session.ice_candidates());
-
-        // Ice candidates.
-        for m in &self.media_lines {
-            candidates.extend(m.ice_candidates());
+        // Session candidates, then each m-line's, deduplicated in that order.
+        // A stable order keeps remote candidate insertion independent of map
+        // hashing, and ICE prioritizes candidates itself.
+        let mut candidates: Vec<&Candidate> = Vec::new();
+        for candidate in self
+            .session
+            .ice_candidates()
+            .chain(self.media_lines.iter().flat_map(MediaLine::ice_candidates))
+        {
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
         }
-
         candidates.into_iter()
     }
 

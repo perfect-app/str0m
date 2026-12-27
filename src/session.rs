@@ -545,7 +545,7 @@ impl Session {
         }
 
         // Attempt to dynamically map this header to some Media/ReceiveStream.
-        self.map_dynamic(header);
+        self.map_dynamic(now, header);
 
         // The dynamic mapping might have added an entry by now.
         if let Some(r) = self.streams.mid_ssrc_rx_by_ssrc_or_rtx(now, ssrc_header) {
@@ -582,7 +582,7 @@ impl Session {
         Some((MID_PROBE, ssrc))
     }
 
-    fn map_dynamic(&mut self, header: &RtpHeader) {
+    fn map_dynamic(&mut self, now: Instant, header: &RtpHeader) {
         // There are two strategies for dynamically mapping SSRC. Both use the RTP "mid"
         // header extension.
         // A) Mid+Rid - used when doing simulcast. Rid points out which
@@ -621,7 +621,7 @@ impl Session {
             let midrid = MidRid(mid, Some(rid));
 
             self.streams
-                .map_dynamic_by_rid(header.ssrc, midrid, media, *payload, is_main);
+                .map_dynamic_by_rid(now, header.ssrc, midrid, media, *payload, is_main);
         } else {
             // Case B - the payload type identifies RTX. RED rides the main SSRC, so a RED
             // PT is also "main".
@@ -631,7 +631,7 @@ impl Session {
             let midrid = MidRid(mid, None);
 
             self.streams
-                .map_dynamic_by_pt(header.ssrc, midrid, media, *payload, is_main);
+                .map_dynamic_by_pt(now, header.ssrc, midrid, media, *payload, is_main);
         }
     }
 

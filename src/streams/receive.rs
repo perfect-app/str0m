@@ -119,6 +119,11 @@ pub struct StreamRx {
 
     /// The configured threshold before considering the lack of packets as going into paused.
     pause_threshold: Duration,
+
+    /// Declaration order across all receive streams. Higher means the stream was
+    /// declared more recently, and is what `stream_rx_by_midrid` prefers when two
+    /// streams share one midrid.
+    pub(crate) declared: u64,
 }
 
 /// The last sender info we recieved.
@@ -186,6 +191,7 @@ impl StreamRx {
             paused: true,
             need_paused_event: false,
             pause_threshold,
+            declared: 0,
         }
     }
 
@@ -917,10 +923,20 @@ impl StreamRx {
     }
 
     #[must_use]
-    pub(crate) fn change_ssrc(&mut self, ssrc: Ssrc) -> bool {
-        // Avoid flapping
-        if ssrc == self.ssrc || Some(ssrc) == self.previous_ssrc {
+    pub(crate) fn change_ssrc(&mut self, now: Instant, ssrc: Ssrc) -> bool {
+        if ssrc == self.ssrc {
             return false;
+        }
+        // Do not flap back to the previous SSRC while this stream is still
+        // receiving: a single late packet from the old SSRC must not reopen it.
+        // Once this stream has been silent past the pause threshold, the previous
+        // SSRC is a real change again (an encoder restart, or a layer that was
+        // disabled and re-enabled, returns to its old SSRC).
+        if Some(ssrc) == self.previous_ssrc {
+            if now < self.last_used + self.pause_threshold {
+                return false;
+            }
+            self.previous_ssrc = None;
         }
 
         debug!(
@@ -1162,6 +1178,42 @@ mod tests {
     }
 
     #[test]
+    fn paused_at_returns_the_earliest_deadline() {
+        let mut streams = crate::streams::Streams::new(false, 1200, Duration::from_millis(1500));
+        for (ssrc, mid) in [(7, "a"), (8, "b")] {
+            streams.expect_stream_rx(ssrc.into(), None, MidRid(mid.into(), None), false);
+        }
+
+        let header = |ssrc: u32| RtpHeader {
+            payload_type: Pt::new_with_value(111),
+            sequence_number: 1,
+            timestamp: 0,
+            ssrc: ssrc.into(),
+            ..Default::default()
+        };
+
+        // Drive the two streams at different instants so their pause deadlines
+        // differ by more than the threshold: paused_at must return the earlier.
+        let t1 = already_happened();
+        let t2 = t1 + Duration::from_millis(3);
+        for (ssrc, now) in [(7u32, t1), (8, t2)] {
+            let header = header(ssrc);
+            let stream = streams.stream_rx(&ssrc.into()).unwrap();
+            let seq_no = stream.extend_seq(&header, false, |_| None);
+            stream.update_register(
+                now,
+                &header,
+                Frequency::FORTY_EIGHT_KHZ,
+                false,
+                seq_no,
+                false,
+            );
+        }
+
+        assert_eq!(streams.paused_at(), Some(t1 + Duration::from_millis(1500)));
+    }
+
+    #[test]
     fn nack_retries_use_receive_stream_rtt() {
         for rtt in [Duration::from_millis(20), Duration::from_millis(250)] {
             let mut stream = stream_with(&[(10, 0), (12, 1920)]);
@@ -1390,7 +1442,7 @@ mod tests {
     fn rtx_ssrc_changes_restore_history_and_main_changes_preserve_it() {
         let mut stream = rtx_stream();
         record_rtx(&mut stream, 65535);
-        assert!(stream.change_ssrc(9.into()));
+        assert!(stream.change_ssrc(Instant::now(), 9.into()));
         assert!(!stream.is_new_packet(true, 65535.into()));
         stream.maybe_reset_rtx(8.into());
         assert!(!stream.is_new_packet(true, 65535.into()));
@@ -1408,6 +1460,41 @@ mod tests {
         assert!(!stream.is_new_packet(true, 65535.into()));
         assert!(stream.is_new_packet(true, seq));
         record_rtx(&mut stream, 65536);
+    }
+
+    #[test]
+    fn previous_ssrc_is_accepted_once_the_stream_is_silent() {
+        let now = already_happened();
+        let mut stream = StreamRx::new(
+            1.into(),
+            MidRid("mid".into(), None),
+            false,
+            Duration::from_millis(1500),
+        );
+
+        // One packet marks the stream live at `now`.
+        let header = RtpHeader {
+            payload_type: Pt::new_with_value(96),
+            sequence_number: 1,
+            timestamp: 0,
+            ssrc: 1.into(),
+            ..Default::default()
+        };
+        let seq_no = stream.extend_seq(&header, false, |_| None);
+        stream.update_register(now, &header, Frequency::NINETY_KHZ, false, seq_no, false);
+
+        // A change to 2 is a real change.
+        assert!(stream.change_ssrc(now, 2.into()));
+        assert_eq!(stream.ssrc(), 2.into());
+
+        // A late packet from 1 while 2 is still live does not reopen it.
+        assert!(!stream.change_ssrc(now, 1.into()));
+
+        // Once 2 has been silent past the pause threshold, 1 is a real change
+        // again: an encoder restart, or a layer that was disabled and re-enabled.
+        let later = now + Duration::from_millis(2000);
+        assert!(stream.change_ssrc(later, 1.into()));
+        assert_eq!(stream.ssrc(), 1.into());
     }
 
     fn rtx_stream() -> StreamRx {

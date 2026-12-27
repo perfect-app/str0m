@@ -311,11 +311,17 @@ impl Stats {
 
         self.events.push_back(StatsEvent::Peer(event));
 
-        for (_, event) in snapshot.ingress.drain() {
+        // Media stats in a stable midrid order, so two runs emit events in the
+        // same sequence regardless of map hashing.
+        let mut ingress: Vec<_> = snapshot.ingress.drain().collect();
+        ingress.sort_by_key(|(midrid, _)| *midrid);
+        for (_, event) in ingress {
             self.events.push_back(StatsEvent::MediaIngress(event));
         }
 
-        for (_, event) in snapshot.egress.drain() {
+        let mut egress: Vec<_> = snapshot.egress.drain().collect();
+        egress.sort_by_key(|(midrid, _)| *midrid);
+        for (_, event) in egress {
             self.events.push_back(StatsEvent::MediaEgress(event));
         }
 

@@ -181,6 +181,11 @@ pub struct StreamTx {
 
     /// MTU warn threshold; used to cap spurious-padding RTX cache lookups.
     mtu_warn: usize,
+
+    /// Declaration order across all send streams. Higher means the stream was
+    /// declared more recently, and is what `stream_tx_by_midrid` prefers when two
+    /// streams share one midrid.
+    pub(crate) declared: u64,
 }
 
 /// RTP packet data to enqueue on a direct RTP send stream.
@@ -392,6 +397,7 @@ impl StreamTx {
             remote_acked_ssrc: false,
             remote_acked_rtx_ssrc: false,
             mtu_warn,
+            declared: 0,
         }
     }
 
@@ -1518,6 +1524,37 @@ mod test {
             .collect();
         assert_eq!(queues.len(), 1);
         assert!(queues[0].use_for_padding);
+    }
+
+    #[test]
+    fn declare_stream_tx_hands_over_to_a_new_ssrc() {
+        let mut streams = crate::streams::Streams::new(false, 1200, Duration::from_millis(1500));
+        streams.declare_stream_tx(42.into(), None, MidRid("vid".into(), None));
+
+        // An RTP-mode SFU hands a slot to a new owner by declaring the new SSRC,
+        // then removing the old one. Both must exist between the two calls, the
+        // lookup must prefer the most recently declared, and the old stream must
+        // survive its own removal.
+        streams.declare_stream_tx(99.into(), Some(100.into()), MidRid("vid".into(), None));
+        assert!(streams.has_stream_tx(42.into()));
+        assert!(streams.has_stream_tx(99.into()));
+        assert_eq!(
+            streams
+                .stream_tx_by_midrid(MidRid("vid".into(), None))
+                .unwrap()
+                .ssrc(),
+            99.into()
+        );
+
+        assert!(streams.remove_stream_tx(42.into()));
+        assert!(streams.stream_tx(&99.into()).is_some());
+        assert_eq!(
+            streams
+                .stream_tx_by_midrid(MidRid("vid".into(), None))
+                .unwrap()
+                .ssrc(),
+            99.into()
+        );
     }
 
     #[test]

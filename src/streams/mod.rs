@@ -156,6 +156,11 @@ pub(crate) struct Streams {
     /// hard cap when selecting RTX cache entries for spurious padding.
     mtu_warn: usize,
     pause_threshold: Duration,
+
+    /// Next declaration order to hand out. Incremented on every `declare_stream_tx`
+    /// and `expect_stream_rx`, so the most recently declared stream on a midrid
+    /// wins the `stream_*_by_midrid` lookup.
+    next_declared: u64,
 }
 
 /// Delay between cleaning up the RxLookup.
@@ -180,16 +185,27 @@ impl Streams {
             streams_tx: Default::default(),
             probe_tx: StreamTx::new_probe(mtu_warn),
             probe_media: None,
-            default_ssrc_tx: 0.into(), // this will be changed
+            // Drawn now, before any poll can interleave scoped draws, so the fallback
+            // sender SSRC is a function of the build-time seed rather than of how
+            // many polls run before the first RTCP report.
+            default_ssrc_tx: Ssrc::new(),
             mids_to_report: Vec::with_capacity(10),
             enable_stats,
             mtu_warn,
             pause_threshold,
+            next_declared: 0,
         }
+    }
+
+    fn bump_declared(&mut self) -> u64 {
+        let n = self.next_declared;
+        self.next_declared += 1;
+        n
     }
 
     pub(crate) fn map_dynamic_by_rid(
         &mut self,
+        now: Instant,
         ssrc: Ssrc,
         midrid: MidRid,
         media: &mut Media,
@@ -220,11 +236,12 @@ impl Streams {
             (stream.ssrc(), Some(ssrc))
         };
 
-        self.map_dynamic_finish(midrid, ssrc_main, rtx, media, payload);
+        self.map_dynamic_finish(now, midrid, ssrc_main, rtx, media, payload);
     }
 
     pub(crate) fn map_dynamic_by_pt(
         &mut self,
+        now: Instant,
         ssrc: Ssrc,
         midrid: MidRid,
         media: &mut Media,
@@ -254,12 +271,13 @@ impl Streams {
             (ssrc_main, Some(ssrc))
         };
 
-        self.map_dynamic_finish(midrid, ssrc_main, rtx, media, payload);
+        self.map_dynamic_finish(now, midrid, ssrc_main, rtx, media, payload);
     }
 
     #[allow(clippy::too_many_arguments)]
     fn map_dynamic_finish(
         &mut self,
+        now: Instant,
         midrid: MidRid,
         ssrc_main: Ssrc,
         rtx: Option<Ssrc>,
@@ -267,6 +285,11 @@ impl Streams {
         payload: PayloadParams,
     ) {
         let maybe_stream = self.stream_rx_by_midrid(midrid);
+        // A packet can carry the previous SSRC while the current one is still
+        // receiving. `change_ssrc` refuses to move back to it, and `expect_stream_rx`
+        // would then create a second stream on this midrid. Remember the refusal so
+        // the late packet does not create a stream of its own.
+        let mut stray = false;
 
         if let Some(stream) = maybe_stream {
             let ssrc_from = stream.ssrc();
@@ -275,12 +298,14 @@ impl Streams {
             // Handle changes in SSRC.
             if ssrc_from != ssrc_main {
                 // We got a change in main SSRC for this stream.
-                let did_change = self.change_stream_rx_ssrc(ssrc_from, ssrc_main);
+                let did_change = self.change_stream_rx_ssrc(now, ssrc_from, ssrc_main);
 
-                // When the SSRC changes, any payload type on this RID can start with
-                // a new sequence number. Reset all depayloaders for the RID.
                 if did_change {
+                    // When the SSRC changes, any payload type on this RID can start with
+                    // a new sequence number. Reset all depayloaders for the RID.
                     media.reset_depayloaders_for_rid(midrid.rid());
+                } else {
+                    stray = true;
                 }
             }
 
@@ -295,6 +320,10 @@ impl Streams {
         // If we don't have an RTX PT configured, we don't want NACK.
         let suppress_nack = payload.resend.is_none();
 
+        if stray {
+            return;
+        }
+
         // If stream already exists, this might only "fill in" the RTX.
         self.expect_stream_rx(ssrc_main, rtx, midrid, suppress_nack);
     }
@@ -306,10 +335,13 @@ impl Streams {
         midrid: MidRid,
         suppress_nack: bool,
     ) -> &mut StreamRx {
+        let declared = self.bump_declared();
         let stream = self
             .streams_rx
             .entry(ssrc)
             .or_insert_with(|| StreamRx::new(ssrc, midrid, suppress_nack, self.pause_threshold));
+
+        stream.declared = declared;
 
         if let Some(rtx) = rtx {
             stream.maybe_reset_rtx(rtx);
@@ -333,9 +365,13 @@ impl Streams {
         rtx: Option<Ssrc>,
         midrid: MidRid,
     ) -> &mut StreamTx {
-        self.streams_tx
+        let declared = self.bump_declared();
+        let stream = self
+            .streams_tx
             .entry(ssrc)
-            .or_insert_with(|| StreamTx::new(ssrc, rtx, midrid, self.enable_stats, self.mtu_warn))
+            .or_insert_with(|| StreamTx::new(ssrc, rtx, midrid, self.enable_stats, self.mtu_warn));
+        stream.declared = declared;
+        stream
     }
 
     pub fn remove_stream_tx(&mut self, ssrc: Ssrc) -> bool {
@@ -343,12 +379,11 @@ impl Streams {
     }
 
     pub(crate) fn local_sender_ssrcs(&self) -> Vec<Ssrc> {
-        tx_ssrcs(&self.streams_tx)
+        let mut streams: Vec<_> = self.streams_tx.values().collect();
+        streams.sort_by_key(|s| s.ssrc());
+        streams
             .into_iter()
-            .flat_map(|ssrc| {
-                let s = self.streams_tx.get(&ssrc).expect("known ssrc");
-                std::iter::once(s.ssrc()).chain(s.rtx())
-            })
+            .flat_map(|s| std::iter::once(s.ssrc()).chain(s.rtx()))
             .collect()
     }
 
@@ -498,52 +533,44 @@ impl Streams {
     }
 
     pub(crate) fn poll_keyframe_request(&mut self) -> Option<KeyframeRequest> {
-        for ssrc in tx_ssrcs(&self.streams_tx) {
-            let s = self.streams_tx.get_mut(&ssrc).expect("known ssrc");
-            if let Some(kind) = s.poll_keyframe_request() {
-                return Some(KeyframeRequest {
-                    mid: s.mid(),
-                    rid: s.rid(),
-                    kind,
-                });
-            }
-        }
-        None
+        let mut streams: Vec<_> = self.streams_tx.values_mut().collect();
+        streams.sort_by_key(|s| s.ssrc());
+        streams.into_iter().find_map(|s| {
+            let kind = s.poll_keyframe_request()?;
+            Some(KeyframeRequest {
+                mid: s.mid(),
+                rid: s.rid(),
+                kind,
+            })
+        })
     }
 
     pub(crate) fn poll_sender_feedback(&mut self) -> Option<SenderFeedback> {
-        for ssrc in rx_ssrcs(&self.streams_rx) {
-            let s = self.streams_rx.get_mut(&ssrc).expect("known ssrc");
-            if let Some((sender_info, at)) = s.poll_sender_info() {
-                return Some(SenderFeedback {
-                    mid: s.mid(),
-                    rid: s.rid(),
-                    received_at: at,
-                    sender_info,
-                });
-            }
-        }
-        None
+        let mut streams: Vec<_> = self.streams_rx.values_mut().collect();
+        streams.sort_by_key(|s| s.ssrc());
+        streams.into_iter().find_map(|s| {
+            let (sender_info, at) = s.poll_sender_info()?;
+            Some(SenderFeedback {
+                mid: s.mid(),
+                rid: s.rid(),
+                received_at: at,
+                sender_info,
+            })
+        })
     }
 
     pub(crate) fn poll_remb_request(&mut self) -> Option<(Mid, Bitrate)> {
-        for ssrc in tx_ssrcs(&self.streams_tx) {
-            let s = self.streams_tx.get_mut(&ssrc).expect("known ssrc");
-            if let Some(bitrate) = s.poll_remb_request() {
-                return Some((s.mid(), bitrate));
-            }
-        }
-        None
+        let mut streams: Vec<_> = self.streams_tx.values_mut().collect();
+        streams.sort_by_key(|s| s.ssrc());
+        streams
+            .into_iter()
+            .find_map(|s| s.poll_remb_request().map(|b| (s.mid(), b)))
     }
 
     pub(crate) fn poll_stream_paused(&mut self) -> Option<StreamPaused> {
-        for ssrc in rx_ssrcs(&self.streams_rx) {
-            let s = self.streams_rx.get_mut(&ssrc).expect("known ssrc");
-            if let Some(paused) = s.poll_paused() {
-                return Some(paused);
-            }
-        }
-        None
+        let mut streams: Vec<_> = self.streams_rx.values_mut().collect();
+        streams.sort_by_key(|s| s.ssrc());
+        streams.into_iter().find_map(|s| s.poll_paused())
     }
 
     pub(crate) fn has_stream_rx(&self, ssrc: Ssrc) -> bool {
@@ -577,14 +604,13 @@ impl Streams {
     }
 
     pub(crate) fn ssrcs_tx(&self, mid: Mid) -> Vec<(Ssrc, Option<Ssrc>)> {
-        tx_ssrcs(&self.streams_tx)
-            .into_iter()
-            .filter(|ssrc| self.streams_tx.get(ssrc).is_some_and(|s| s.mid() == mid))
-            .map(|ssrc| {
-                let s = self.streams_tx.get(&ssrc).expect("known ssrc");
-                (s.ssrc(), s.rtx())
-            })
-            .collect()
+        let mut streams: Vec<_> = self
+            .streams_tx
+            .values()
+            .filter(|s| s.mid() == mid)
+            .collect();
+        streams.sort_by_key(|s| s.ssrc());
+        streams.into_iter().map(|s| (s.ssrc(), s.rtx())).collect()
     }
 
     pub(crate) fn new_ssrc(&self) -> Ssrc {
@@ -632,16 +658,13 @@ impl Streams {
         self.streams_rx.keys().copied().min().unwrap_or(0.into())
     }
 
-    pub(crate) fn first_ssrc_local(&mut self) -> Ssrc {
+    pub(crate) fn first_ssrc_local(&self) -> Ssrc {
         if let Some(ssrc) = self.streams_tx.keys().copied().min() {
             // If there is some local Tx SSRC, use that.
             ssrc
         } else {
-            // Fallback in case we don't have any Tx SSRC.
-            if *self.default_ssrc_tx == 0 {
-                // Do not use 0, allocate one that is not in session already.
-                self.default_ssrc_tx = self.new_ssrc();
-            }
+            // Fallback for when there is no Tx SSRC yet. Drawn at construction,
+            // so it never depends on how many polls ran before this call.
             self.default_ssrc_tx
         }
     }
@@ -697,11 +720,22 @@ impl Streams {
             self.probe_media?;
             return Some(&mut self.probe_tx);
         }
-        self.streams_tx.values_mut().find(|s| s.is_midrid(midrid))
+        // Two streams can share a midrid transiently when an RTP-mode SFU declares
+        // a new SSRC before removing the old one. Prefer the most recently declared.
+        self.streams_tx
+            .values_mut()
+            .filter(|s| s.is_midrid(midrid))
+            .max_by_key(|s| s.declared)
     }
 
     pub(crate) fn stream_rx_by_midrid(&mut self, midrid: MidRid) -> Option<&mut StreamRx> {
-        self.streams_rx.values_mut().find(|s| s.is_midrid(midrid))
+        // Same transient ambiguity as the send side: a renegotiation can declare a
+        // second SSRC for one midrid before the old one is removed. Prefer the most
+        // recently declared.
+        self.streams_rx
+            .values_mut()
+            .filter(|s| s.is_midrid(midrid))
+            .max_by_key(|s| s.declared)
     }
 
     pub(crate) fn remove_streams_by_mid(&mut self, mid: Mid) {
@@ -736,7 +770,12 @@ impl Streams {
         }
     }
 
-    pub(crate) fn change_stream_rx_ssrc(&mut self, ssrc_from: Ssrc, ssrc_to: Ssrc) -> bool {
+    pub(crate) fn change_stream_rx_ssrc(
+        &mut self,
+        now: Instant,
+        ssrc_from: Ssrc,
+        ssrc_to: Ssrc,
+    ) -> bool {
         // This unwrap is OK, because we can't call change_stream_rx_ssrc without first
         // knowing there is such a StreamRx.
         let maybe_change = self.streams_rx.get_mut(&ssrc_from).unwrap();
@@ -744,7 +783,7 @@ impl Streams {
         // The StreamRx is allowed to not change the SSRC in case it is switching back
         // to the previous SSRC. This is to avoid flapping in case RTP packets arrive
         // out of order.
-        let did_change = maybe_change.change_ssrc(ssrc_to);
+        let did_change = maybe_change.change_ssrc(now, ssrc_to);
 
         if did_change {
             // Unwrap is OK, see above.

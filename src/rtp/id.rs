@@ -353,7 +353,7 @@ impl Pt {
 /// A combination of Mid/Rid
 ///
 /// In many cases they go hand-in-hand.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct MidRid(pub Mid, pub Option<Rid>);
 
 impl MidRid {
