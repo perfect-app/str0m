@@ -40,9 +40,10 @@ pub struct DirectApi<'a> {
     // methods below re-poll the tree while the `&self` readers do not — with no
     // per-method call to forget. See [`crate::poll`].
     rtc: RtcMut<'a>,
-    // Scopes the non-crypto draws (ids, SSRCs) this API makes to the Rtc's rng
-    // seed, when one is configured.
-    _rng: Option<str0m_proto::RngScope>,
+    // Scopes the non-crypto draws (ids, SSRCs) this API makes to the Rtc's
+    // seeded generator, when one is configured; drops the scope while
+    // preserving the advanced state.
+    _rng: Option<str0m_proto::SeededScope>,
 }
 
 impl<'a> DirectApi<'a> {

@@ -939,9 +939,11 @@ pub struct Rtc {
     sdp_warned_app_reenable: bool,
     last_timeout_reason: Reason,
     crypto_provider: Arc<crate::crypto::CryptoProvider>,
-    // The rng seed used to scope non-crypto draws and the DTLS handshake. `None`
-    // in production, which keeps the system CSPRNG on every draw.
-    rng_seed: Option<u64>,
+    // The seeded non-crypto generator an Rtc owns. `None` in production, which
+    // keeps the system CSPRNG on every draw. Seeded once from the configured
+    // seed and advanced across operations, so the sequence continues rather
+    // than restarting on each poll or change.
+    rng_state: Option<str0m_proto::SeededRng>,
     // The instant the Rtc was built on, the time zero of the deterministic clock
     // a seeded Rtc maps its NTP timestamps onto. Equal to the build `start`.
     time_origin: Instant,
@@ -1260,9 +1262,11 @@ impl Rtc {
 
         // A configured seed scopes every non-crypto draw the Rtc makes below
         // (session id, ICE credentials and tie breaker now; SSRCs, STUN
-        // transaction ids and ids later) through a seeded generator.
-        let rng_seed = config.rng_seed;
-        let _rng_guard = rng_seed.map(str0m_proto::rng_scope);
+        // transaction ids and ids later) through a seeded generator. The
+        // generator is seeded once here and advanced by the draws, and stored on
+        // the Rtc so later operations continue the sequence.
+        let rng_state = config.rng_seed.map(str0m_proto::SeededRng::new);
+        let _rng_guard = rng_state.as_ref().map(str0m_proto::seeded_scope);
 
         let session = Session::new(&config);
 
@@ -1349,7 +1353,7 @@ impl Rtc {
             sdp_warned_app_reenable: false,
             last_timeout_reason: Reason::NotHappening,
             crypto_provider,
-            rng_seed,
+            rng_state,
             time_origin: start,
             fingerprint_verification: config.fingerprint_verification,
             close_dtls_started: false,
@@ -1640,15 +1644,16 @@ impl Rtc {
         }
     }
 
-    /// Install the Rtc's rng seed for the current thread, when one is set.
+    /// Install the Rtc's seeded generator for the current thread, when one is set.
     ///
     /// While the returned guard is alive, every [`str0m_proto::NonCryptographicRng`]
     /// draw made on this thread through this `Rtc`'s components comes from that
-    /// seed. Production (`None`) returns `None` and leaves draws on their normal
-    /// source. Component construction and the change APIs call this when they
-    /// are about to draw ids.
-    pub(crate) fn rng_guard(&self) -> Option<str0m_proto::RngScope> {
-        self.rng_seed.map(str0m_proto::rng_scope)
+    /// generator, advancing its state so the sequence continues across
+    /// operations. Production (`None`) returns `None` and leaves draws on their
+    /// normal source. Component construction and the change APIs call this when
+    /// they are about to draw ids.
+    pub(crate) fn rng_guard(&self) -> Option<str0m_proto::SeededScope> {
+        self.rng_state.as_ref().map(str0m_proto::seeded_scope)
     }
 
     /// Install the Rtc's deterministic clock epoch for the current thread, when
@@ -1657,7 +1662,8 @@ impl Rtc {
     /// process wall clock, so a seeded `Rtc` never leaks the ambient clock into
     /// its RTCP sender reports.
     pub(crate) fn clock_guard(&self) -> Option<crate::util::ClockEpochGuard> {
-        self.rng_seed
+        self.rng_state
+            .as_ref()
             .map(|_| crate::util::clock_epoch_scope(self.time_origin))
     }
 

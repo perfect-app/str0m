@@ -148,3 +148,31 @@ fn seeded_pairs_reproduce_transmits() -> Result<(), RtcError> {
 
     Ok(())
 }
+
+#[test]
+#[cfg(feature = "rust-crypto")]
+fn seeded_ice_restart_draws_new_credentials() {
+    init_crypto_default();
+    let start = Instant::now();
+    let cert = str0m::crypto::from_feature_flags()
+        .dtls_provider
+        .generate_certificate()
+        .expect("generate one shared certificate");
+
+    let mut rtc = RtcConfig::new()
+        .set_rng_seed(42)
+        .set_dtls_cert(cert)
+        .build(start);
+
+    let initial = rtc.direct_api().local_ice_credentials();
+    let first_restart = rtc.sdp_api().ice_restart(false);
+    let second_restart = rtc.sdp_api().ice_restart(false);
+
+    // The credentials in effect before a restart differ from both restarts,
+    // and back-to-back restarts draw distinct credentials: the generator must
+    // advance, not replay the seed's first draw on every call.
+    assert_ne!(initial.ufrag, first_restart.ufrag);
+    assert_ne!(initial.pass, first_restart.pass);
+    assert_ne!(first_restart.ufrag, second_restart.ufrag);
+    assert_ne!(first_restart.pass, second_restart.pass);
+}
