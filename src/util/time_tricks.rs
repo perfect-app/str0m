@@ -1,4 +1,5 @@
 use std::backtrace::Backtrace;
+use std::cell::RefCell;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -53,6 +54,31 @@ pub(crate) fn already_happened() -> Instant {
     BEGINNING_OF_TIME.0
 }
 
+thread_local! {
+    // A deterministic Instant -> SystemTime mapping, installed by a seeded Rtc
+    // for the duration of one of its operations. When present, `origin` maps to
+    // `epoch` and every other instant maps relative to that, so NTP timestamps
+    // reproduce from the seed instead of the process wall clock.
+    static CLOCK_EPOCH: RefCell<Option<(Instant, SystemTime)>> = const { RefCell::new(None) };
+}
+
+/// A guard holding the previous clock epoch while a deterministic one is active.
+pub(crate) struct ClockEpochGuard(Option<(Instant, SystemTime)>);
+
+impl Drop for ClockEpochGuard {
+    fn drop(&mut self) {
+        CLOCK_EPOCH.with(|e| *e.borrow_mut() = self.0.take());
+    }
+}
+
+/// Map `origin` to the unix epoch for the current thread, for as long as the
+/// returned guard is alive. A seeded `Rtc` installs this so its NTP timestamps
+/// are a pure function of the elapsed media time, not the ambient clock.
+pub(crate) fn clock_epoch_scope(origin: Instant) -> ClockEpochGuard {
+    let prev = CLOCK_EPOCH.with(|e| e.replace(Some((origin, SystemTime::UNIX_EPOCH))));
+    ClockEpochGuard(prev)
+}
+
 pub trait InstantExt {
     /// Convert an Instant to a Duration for unix time.
     ///
@@ -90,18 +116,7 @@ const F32: f64 = 4_294_967_296.0;
 
 impl InstantExt for Instant {
     fn to_unix_duration(&self) -> Duration {
-        // This is a bit fishy. We "freeze" a moment in time for Instant and SystemTime,
-        // so we can make relative comparisons of Instant - Instant and translate that to
-        // SystemTime - unix epoch. Hopefully the error is quite small.
-        if *self < BEGINNING_OF_TIME.0 {
-            warn!("{}", Backtrace::force_capture());
-            warn!("Time went backwards from beginning_of_time Instant");
-        }
-
-        let duration_since_time_0 = self.duration_since(BEGINNING_OF_TIME.0);
-        let system_time = BEGINNING_OF_TIME.1 + duration_since_time_0;
-
-        system_time
+        mapped_system_time(self)
             .duration_since(SystemTime::UNIX_EPOCH)
             .expect("clock to go forwards from unix epoch")
     }
@@ -111,17 +126,29 @@ impl InstantExt for Instant {
     }
 
     fn to_system_time(&self) -> SystemTime {
-        // This is a bit fishy. We "freeze" a moment in time for Instant and SystemTime,
-        // so we can make relative comparisons of Instant - Instant and translate that to
-        // SystemTime - unix epoch. Hopefully the error is quite small.
-        if *self < BEGINNING_OF_TIME.0 {
-            warn!("{}", Backtrace::force_capture());
-            warn!("Time went backwards from beginning_of_time Instant");
-        }
-
-        let duration_since_time_0 = self.duration_since(BEGINNING_OF_TIME.0);
-        BEGINNING_OF_TIME.1 + duration_since_time_0
+        mapped_system_time(self)
     }
+}
+
+/// The SystemTime an instant maps to. A seeded `Rtc` installs a deterministic
+/// epoch (`CLOCK_EPOCH`) so the result is a pure function of the injected
+/// instant; production maps through `BEGINNING_OF_TIME`, frozen from the
+/// ambient clock.
+fn mapped_system_time(instant: &Instant) -> SystemTime {
+    if let Some((origin, epoch)) = CLOCK_EPOCH.with(|e| *e.borrow()) {
+        return epoch + instant.duration_since(origin);
+    }
+
+    // This is a bit fishy. We "freeze" a moment in time for Instant and SystemTime,
+    // so we can make relative comparisons of Instant - Instant and translate that to
+    // SystemTime - unix epoch. Hopefully the error is quite small.
+    if *instant < BEGINNING_OF_TIME.0 {
+        warn!("{}", Backtrace::force_capture());
+        warn!("Time went backwards from beginning_of_time Instant");
+    }
+
+    let duration_since_time_0 = instant.duration_since(BEGINNING_OF_TIME.0);
+    BEGINNING_OF_TIME.1 + duration_since_time_0
 }
 
 impl SystemTimeExt for SystemTime {

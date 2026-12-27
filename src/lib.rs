@@ -942,6 +942,9 @@ pub struct Rtc {
     // The rng seed used to scope non-crypto draws and the DTLS handshake. `None`
     // in production, which keeps the system CSPRNG on every draw.
     rng_seed: Option<u64>,
+    // The instant the Rtc was built on, the time zero of the deterministic clock
+    // a seeded Rtc maps its NTP timestamps onto. Equal to the build `start`.
+    time_origin: Instant,
     fingerprint_verification: bool,
     close_dtls_started: bool,
     // Signals which halves of the tree may need re-polling. Written locally by
@@ -1347,6 +1350,7 @@ impl Rtc {
             last_timeout_reason: Reason::NotHappening,
             crypto_provider,
             rng_seed,
+            time_origin: start,
             fingerprint_verification: config.fingerprint_verification,
             close_dtls_started: false,
             readiness: Readiness::armed(),
@@ -1647,6 +1651,16 @@ impl Rtc {
         self.rng_seed.map(str0m_proto::rng_scope)
     }
 
+    /// Install the Rtc's deterministic clock epoch for the current thread, when
+    /// seeded. While the guard is alive, NTP and unix timestamps derived from
+    /// injected instants map relative to the Rtc's build instant instead of the
+    /// process wall clock, so a seeded `Rtc` never leaks the ambient clock into
+    /// its RTCP sender reports.
+    pub(crate) fn clock_guard(&self) -> Option<crate::util::ClockEpochGuard> {
+        self.rng_seed
+            .map(|_| crate::util::clock_epoch_scope(self.time_origin))
+    }
+
     /// Poll the `Rtc` instance for output. Output can be three things, something to _Transmit_
     /// via a UDP socket (maybe via a TURN server). An _Event_, such as receiving media data,
     /// or a _Timeout_.
@@ -1664,8 +1678,9 @@ impl Rtc {
     /// See [`Rtc`] instance documentation for how this is expected to be used in a loop.
     pub fn poll_output(&mut self) -> Result<Output, RtcError> {
         // Scope the non-crypto draws (STUN transaction ids, RTP sequence
-        // numbers, VP9 picture ids) to the configured seed for this poll.
+        // numbers, VP9 picture ids) and the NTP clock to the configured seed.
         let _rng_guard = self.rng_guard();
+        let _clock_guard = self.clock_guard();
         // SCTP packets fed into DTLS require another pass. Loop here so a large
         // batch does not grow the stack with one recursive call per packet.
         let o = loop {
@@ -2108,8 +2123,9 @@ impl Rtc {
             return Ok(());
         }
 
-        // Scope the non-crypto draws to the configured seed for this input.
+        // Scope the non-crypto draws and the NTP clock to the configured seed.
         let _rng_guard = self.rng_guard();
+        let _clock_guard = self.clock_guard();
 
         // The handlers below each arm their own `Wake`; nothing to do here.
         match input {
