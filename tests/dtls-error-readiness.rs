@@ -39,7 +39,10 @@ fn rejected_client_hello_keeps_rtc_alive() {
 
     let error = receive(&mut rtc, now, &packet).unwrap_err();
     assert!(matches!(error, RtcError::Dtls(_)), "got {error:?}");
-    assert!(rtc.is_alive(), "a DTLS receive error must not close the RTC");
+    assert!(
+        rtc.is_alive(),
+        "a DTLS receive error must not close the RTC"
+    );
 
     let _ = receive(&mut rtc, now, &packet);
     assert!(rtc.is_alive(), "a repeated receive keeps the RTC alive");
@@ -56,13 +59,15 @@ fn forged_plaintext_fatal_alert_keeps_rtc_alive() {
 
     // Epoch-0 fatal handshake_failure alert, valid DTLS 1.2 framing.
     let packet = [
-        0x15, 0xfe, 0xfd, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02,
-        0x28,
+        0x15, 0xfe, 0xfd, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x28,
     ];
 
     let error = receive(&mut rtc, now, &packet).unwrap_err();
     assert!(matches!(error, RtcError::Dtls(_)), "got {error:?}");
-    assert!(rtc.is_alive(), "a forged fatal alert must not close the RTC");
+    assert!(
+        rtc.is_alive(),
+        "a forged fatal alert must not close the RTC"
+    );
 
     match rtc.poll_output().unwrap() {
         Output::Timeout(_) => {}
