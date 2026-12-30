@@ -523,6 +523,7 @@ dependencies = [
 [[package]]
 name = "dimpl"
 version = "0.10.0"
+source = "git+https://github.com/perfect-app/dimpl?branch=dst-determinism#18ebe81029b5f7405fa829955ed824407f3fd37f"
 dependencies = [
  "aes",
  "aes-gcm",
