@@ -2337,8 +2337,11 @@ impl Rtc {
                     dtls.maybe_start(false, recv_time.max(*last_now))
                         .map_err(|e| state.dtls_error(e))?;
                 }
-                dtls.handle_receive(dtls_packet)
-                    .map_err(|e| state.dtls_error(e))?;
+                // A datagram from the network is attacker-forgeable (for
+                // example an epoch-0 fatal alert before the handshake is
+                // authenticated). Report the error to the caller so it can
+                // drop the datagram, but leave the Rtc alive.
+                dtls.handle_receive(dtls_packet)?;
             }
             Rtp(rtp) => session.handle_rtp_receive(recv_time, rtp, &mut readiness.wake()),
             Rtcp(rtcp) => session.handle_rtcp_receive(recv_time, rtcp, &mut readiness.wake()),
