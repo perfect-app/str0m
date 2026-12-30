@@ -1,5 +1,20 @@
 # Unreleased
 
+  * Move reset transmit streams to the new SSRC key in the stream map #3
+  * Limit periodic ALR probes to 6× the bandwidth estimate #1268
+  * Let the bandwidth estimate rise above earlier ALR probe results #1268
+  * Emit whole VP9 pictures without a marker when the next picture starts #1256
+  * Keep `SenderInfo::rtp_time` in the same timestamp cycle as media time #1265
+  * Keep late packets after a pause from moving media time ahead #1264
+  * Generate each media or ICE identifier with one random fill #1258
+  * Send a PictureID in VP8 packets by default #1251
+  * Accept only AEAD cipher suites for OpenSSL DTLS 1.2 #1250
+  * Document how to check incoming packet sources with `Rtc::accepts()` #1241
+  * Start ICE checks without other input when the peer is ICE-lite #1249
+  * Disconnect `Rtc` on any DTLS backend error #1245
+  * Reduce per-packet overhead for RTP and RTCP #1240
+  * Ignore late TWCC packets older than the reported history #1248
+  * Use the latest active media SSRC in TWCC feedback #1247
   * Drain bundled OpenSSL DTLS records and bound unread input #1221
   * Skip frame-mode media scans during timeout and poll in `rtp_mode` #1232
   * Drop oversized OpenSSL DTLS datagrams so queued output can proceed #1228

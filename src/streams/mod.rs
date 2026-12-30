@@ -740,6 +740,44 @@ impl Streams {
             .max_by_key(|s| s.declared)
     }
 
+    pub(crate) fn reset_stream_tx(
+        &mut self,
+        midrid: MidRid,
+        new_ssrc: Ssrc,
+        new_rtx: Option<Ssrc>,
+    ) -> Option<&mut StreamTx> {
+        // The probe source is not part of streams_tx and cannot be reset here.
+        if midrid == MidRid(MID_PROBE, None) {
+            return None;
+        }
+
+        let old_ssrc = self
+            .streams_tx
+            .values()
+            .filter(|s| s.is_midrid(midrid))
+            .max_by_key(|s| s.declared)?
+            .ssrc();
+
+        if old_ssrc == new_ssrc {
+            return None;
+        }
+
+        let stream = self.streams_tx.get(&old_ssrc)?;
+
+        if stream.rtx().is_some() && stream.rtx() == new_rtx {
+            return None;
+        }
+
+        if self.streams_tx.contains_key(&new_ssrc) {
+            return None;
+        }
+
+        let mut stream = self.streams_tx.remove(&old_ssrc)?;
+        stream.reset_ssrc(new_ssrc, new_rtx);
+        self.streams_tx.insert(new_ssrc, stream);
+        self.streams_tx.get_mut(&new_ssrc)
+    }
+
     pub(crate) fn stream_rx_by_midrid(&mut self, midrid: MidRid) -> Option<&mut StreamRx> {
         // Same transient ambiguity as the send side: a renegotiation can declare a
         // second SSRC for one midrid before the old one is removed. Prefer the most

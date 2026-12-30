@@ -1,7 +1,8 @@
 //! X25519 key exchange using OpenSSL.
 //!
-//! This module is compiled out when the `fips140` feature is enabled,
-//! since X25519 is not NIST approved (SP 800-56A).
+//! Standalone X25519 is excluded by `fips140`, since it is not NIST approved
+//! (SP 800-56A). On OpenSSL 3.0+, it is still used by X25519MLKEM768
+//! when the active providers support ML-KEM-768.
 
 use dimpl::crypto::{ActiveKeyExchange, Buf, NamedGroup, SupportedKxGroup};
 use dimpl::{CryptoError, CryptoOperation};
@@ -17,7 +18,11 @@ impl SupportedKxGroup for X25519 {
         NamedGroup::X25519
     }
 
-    fn start_exchange(&self, buf: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+    fn start_exchange(
+        &self,
+        buf: Buf,
+        _rng_seed: Option<u64>,
+    ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
         Ok(Box::new(X25519KeyExchange::new(buf)?))
     }
 }
@@ -170,7 +175,7 @@ mod tests {
         let group: &dyn SupportedKxGroup = &KX_GROUP_X25519;
         assert_eq!(group.name(), NamedGroup::X25519);
 
-        let exchange = group.start_exchange(Buf::new()).unwrap();
+        let exchange = group.start_exchange(Buf::new(), None).unwrap();
         assert_eq!(exchange.pub_key().len(), 32);
         assert_eq!(exchange.group(), NamedGroup::X25519);
     }
