@@ -277,7 +277,11 @@ impl SupportedKxGroup for X25519Kx {
         NamedGroup::X25519
     }
 
-    fn start_exchange(&self, buf: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+    fn start_exchange(
+        &self,
+        buf: Buf,
+        _rng_seed: Option<u64>,
+    ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
         Ok(Box::new(X25519KeyExchange::new(buf)?))
     }
 }
@@ -291,8 +295,8 @@ mod tests {
     /// Two wincrypto X25519 exchanges must produce identical shared secrets.
     #[test]
     fn roundtrip_symmetric() {
-        let alice = X25519Kx.start_exchange(Buf::new()).unwrap();
-        let bob = X25519Kx.start_exchange(Buf::new()).unwrap();
+        let alice = X25519Kx.start_exchange(Buf::new(), None).unwrap();
+        let bob = X25519Kx.start_exchange(Buf::new(), None).unwrap();
 
         let alice_pub = alice.pub_key().to_vec();
         let bob_pub = bob.pub_key().to_vec();
@@ -323,7 +327,7 @@ mod tests {
         let dalek_pub = PublicKey::from(&dalek_secret);
 
         // Generate a key pair with wincrypto CNG
-        let win_kx = X25519Kx.start_exchange(Buf::new()).unwrap();
+        let win_kx = X25519Kx.start_exchange(Buf::new(), None).unwrap();
         let win_pub = win_kx.pub_key().to_vec();
 
         // wincrypto completes with dalek's public key

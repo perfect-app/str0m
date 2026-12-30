@@ -84,11 +84,15 @@ impl SupportedKxGroup for X25519MlKem768 {
         NamedGroup::X25519MLKEM768
     }
 
-    fn start_exchange(&self, mut buf: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+    fn start_exchange(
+        &self,
+        mut buf: Buf,
+        _rng_seed: Option<u64>,
+    ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
         kem_api()?;
         let key = generate_key()?;
         let public_key = export_encapsulation_key(*key)?;
-        let x25519 = KX_GROUP_X25519.start_exchange(Buf::new())?;
+        let x25519 = KX_GROUP_X25519.start_exchange(Buf::new(), None)?;
         buf.clear();
         buf.extend_from_slice(&public_key);
         buf.extend_from_slice(x25519.pub_key());
@@ -132,7 +136,7 @@ impl SupportedKxGroup for X25519MlKem768 {
                 CryptoOperation::CompleteKeyExchange,
             ));
         }
-        let x25519 = KX_GROUP_X25519.start_exchange(Buf::new())?;
+        let x25519 = KX_GROUP_X25519.start_exchange(Buf::new(), None)?;
         let x25519_public = x25519.pub_key().to_vec();
         complete_x25519(x25519, x25519_key, kem_secret.as_ref(), shared_secret)?;
         public_key.clear();
@@ -373,9 +377,12 @@ mod tests {
     #[test]
     fn hybrid_roundtrip_or_unavailable() {
         let group = &KX_GROUP_X25519_MLKEM768;
-        assert_eq!(is_available(), group.start_exchange(Buf::new()).is_ok());
+        assert_eq!(
+            is_available(),
+            group.start_exchange(Buf::new(), None).is_ok()
+        );
         for group in super::super::default_provider().kx_groups {
-            let client = group.start_exchange(Buf::new()).unwrap();
+            let client = group.start_exchange(Buf::new(), None).unwrap();
             let mut server_share = Buf::new();
             let mut server_secret = Buf::new();
             if group.name() == NamedGroup::X25519MLKEM768 {
@@ -386,7 +393,7 @@ mod tests {
                 assert_eq!(server_share.len(), CIPHERTEXT_LEN + X25519_LEN);
                 assert_eq!(server_secret.len(), 2 * SECRET_LEN);
             } else {
-                let server = group.start_exchange(Buf::new()).unwrap();
+                let server = group.start_exchange(Buf::new(), None).unwrap();
                 server_share.extend_from_slice(server.pub_key());
                 server
                     .complete(client.pub_key(), &mut server_secret)
@@ -448,7 +455,9 @@ mod tests {
             eprintln!("Skipping implicit rejection test: CNG KEM is unavailable");
             return;
         }
-        let client = KX_GROUP_X25519_MLKEM768.start_exchange(Buf::new()).unwrap();
+        let client = KX_GROUP_X25519_MLKEM768
+            .start_exchange(Buf::new(), None)
+            .unwrap();
         let mut server_share = Buf::new();
         let mut server_secret = Buf::new();
         KX_GROUP_X25519_MLKEM768
@@ -491,13 +500,17 @@ mod tests {
             CIPHERTEXT_LEN + X25519_LEN,
             CIPHERTEXT_LEN + X25519_LEN + 1,
         ] {
-            let client = KX_GROUP_X25519_MLKEM768.start_exchange(Buf::new()).unwrap();
+            let client = KX_GROUP_X25519_MLKEM768
+                .start_exchange(Buf::new(), None)
+                .unwrap();
             let mut secret = Buf::new();
             secret.extend_from_slice(b"secret");
             assert!(client.complete(&vec![0; len], &mut secret).is_err());
             assert_eq!(secret.as_ref(), b"secret");
         }
-        let client = KX_GROUP_X25519_MLKEM768.start_exchange(Buf::new()).unwrap();
+        let client = KX_GROUP_X25519_MLKEM768
+            .start_exchange(Buf::new(), None)
+            .unwrap();
         let mut invalid = client.pub_key().to_vec();
         invalid[..ENCAPSULATION_KEY_LEN].fill(0xff);
         assert!(

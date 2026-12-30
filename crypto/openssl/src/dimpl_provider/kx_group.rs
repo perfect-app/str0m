@@ -125,7 +125,11 @@ impl SupportedKxGroup for P256 {
         NamedGroup::Secp256r1
     }
 
-    fn start_exchange(&self, buf: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+    fn start_exchange(
+        &self,
+        buf: Buf,
+        _rng_seed: Option<u64>,
+    ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
         Ok(Box::new(EcdhKeyExchange::new(NamedGroup::Secp256r1, buf)?))
     }
 }
@@ -139,7 +143,11 @@ impl SupportedKxGroup for P384 {
         NamedGroup::Secp384r1
     }
 
-    fn start_exchange(&self, buf: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+    fn start_exchange(
+        &self,
+        buf: Buf,
+        _rng_seed: Option<u64>,
+    ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
         Ok(Box::new(EcdhKeyExchange::new(NamedGroup::Secp384r1, buf)?))
     }
 }
@@ -310,7 +318,7 @@ mod tests {
         {
             let hybrid = &super::super::x25519_mlkem768::KX_GROUP_X25519_MLKEM768;
             if key_type_available(c"X25519") && key_type_available(c"ML-KEM-768") {
-                let client = hybrid.start_exchange(Buf::new()).unwrap();
+                let client = hybrid.start_exchange(Buf::new(), None).unwrap();
                 let mut server_share = Buf::new();
                 let mut server_secret = Buf::new();
                 hybrid
@@ -330,7 +338,7 @@ mod tests {
     #[test]
     fn all_kx_groups_produce_working_exchanges() {
         for group in kx_groups() {
-            let alice = group.start_exchange(Buf::new()).unwrap();
+            let alice = group.start_exchange(Buf::new(), None).unwrap();
             let mut bob_pub = Buf::new();
             let mut bob_secret = Buf::new();
             if group.name() == NamedGroup::X25519MLKEM768 {
@@ -338,7 +346,7 @@ mod tests {
                     .complete_exchange(alice.pub_key(), &mut bob_pub, &mut bob_secret)
                     .unwrap();
             } else {
-                let bob = group.start_exchange(Buf::new()).unwrap();
+                let bob = group.start_exchange(Buf::new(), None).unwrap();
                 bob_pub.extend_from_slice(bob.pub_key());
                 bob.complete(alice.pub_key(), &mut bob_secret).unwrap();
             }

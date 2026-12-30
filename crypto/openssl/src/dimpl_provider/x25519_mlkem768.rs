@@ -26,7 +26,11 @@ impl SupportedKxGroup for X25519MlKem768 {
         NamedGroup::X25519MLKEM768
     }
 
-    fn start_exchange(&self, mut buf: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+    fn start_exchange(
+        &self,
+        mut buf: Buf,
+        _rng_seed: Option<u64>,
+    ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
         let decapsulation_key = generate_decapsulation_key()
             .map_err(|_| CryptoError::OperationFailed(CryptoOperation::GenerateEphemeralKey))?;
         let encapsulation_key = decapsulation_key
@@ -37,7 +41,7 @@ impl SupportedKxGroup for X25519MlKem768 {
                 CryptoOperation::ComputePublicKey,
             ));
         }
-        let x25519 = KX_GROUP_X25519.start_exchange(Buf::new())?;
+        let x25519 = KX_GROUP_X25519.start_exchange(Buf::new(), None)?;
 
         buf.clear();
         buf.extend_from_slice(&encapsulation_key);
@@ -85,7 +89,7 @@ impl SupportedKxGroup for X25519MlKem768 {
             ciphertext_len == CIPHERTEXT_LEN && secret_len == SECRET_LEN,
         )?;
 
-        let x25519 = KX_GROUP_X25519.start_exchange(Buf::new())?;
+        let x25519 = KX_GROUP_X25519.start_exchange(Buf::new(), None)?;
         let x25519_public = x25519.pub_key().to_vec();
         complete_x25519(x25519, x25519_key, kem_secret.as_ref(), shared_secret)?;
         public_key.clear();
@@ -126,7 +130,7 @@ pub(super) fn is_available() -> bool {
 
 fn check_available() -> Result<(), CryptoError> {
     // A fetch alone does not establish support for key generation, import, or KEM operations.
-    let client = KX_GROUP_X25519_MLKEM768.start_exchange(Buf::new())?;
+    let client = KX_GROUP_X25519_MLKEM768.start_exchange(Buf::new(), None)?;
     let mut server_share = Buf::new();
     let mut server_secret = Buf::new();
     KX_GROUP_X25519_MLKEM768.complete_exchange(
@@ -313,7 +317,9 @@ mod tests {
         if !hybrid_available() {
             return;
         }
-        let client = KX_GROUP_X25519_MLKEM768.start_exchange(Buf::new()).unwrap();
+        let client = KX_GROUP_X25519_MLKEM768
+            .start_exchange(Buf::new(), None)
+            .unwrap();
         assert_eq!(client.pub_key().len(), ENCAPSULATION_KEY_LEN + X25519_LEN);
         let mut server_share = Buf::new();
         let mut server_secret = Buf::new();
@@ -356,7 +362,9 @@ mod tests {
             CIPHERTEXT_LEN + X25519_LEN,
             CIPHERTEXT_LEN + X25519_LEN + 1,
         ] {
-            let client = KX_GROUP_X25519_MLKEM768.start_exchange(Buf::new()).unwrap();
+            let client = KX_GROUP_X25519_MLKEM768
+                .start_exchange(Buf::new(), None)
+                .unwrap();
             let mut secret = Buf::new();
             secret.extend_from_slice(b"secret");
             assert!(client.complete(&vec![0; len], &mut secret).is_err());
@@ -369,7 +377,9 @@ mod tests {
         if !hybrid_available() {
             return;
         }
-        let client = KX_GROUP_X25519_MLKEM768.start_exchange(Buf::new()).unwrap();
+        let client = KX_GROUP_X25519_MLKEM768
+            .start_exchange(Buf::new(), None)
+            .unwrap();
         let mut share = client.pub_key().to_vec();
         share[..ENCAPSULATION_KEY_LEN].fill(0xff);
         assert!(

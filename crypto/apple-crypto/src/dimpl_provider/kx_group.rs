@@ -93,7 +93,11 @@ impl SupportedKxGroup for P256 {
         NamedGroup::Secp256r1
     }
 
-    fn start_exchange(&self, buf: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+    fn start_exchange(
+        &self,
+        buf: Buf,
+        _rng_seed: Option<u64>,
+    ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
         Ok(Box::new(EcdhKeyExchange::new(NamedGroup::Secp256r1, buf)?))
     }
 }
@@ -107,7 +111,11 @@ impl SupportedKxGroup for P384 {
         NamedGroup::Secp384r1
     }
 
-    fn start_exchange(&self, buf: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+    fn start_exchange(
+        &self,
+        buf: Buf,
+        _rng_seed: Option<u64>,
+    ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
         Ok(Box::new(EcdhKeyExchange::new(NamedGroup::Secp384r1, buf)?))
     }
 }
@@ -120,7 +128,11 @@ impl SupportedKxGroup for X25519MlKem768 {
         NamedGroup::X25519MLKEM768
     }
 
-    fn start_exchange(&self, mut buf: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+    fn start_exchange(
+        &self,
+        mut buf: Buf,
+        _rng_seed: Option<u64>,
+    ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
         if !platform_crypto::HybridKeyExchange::is_available() {
             return Err(CryptoError::UnsupportedKeyExchangeGroup(self.name()));
         }
@@ -243,7 +255,7 @@ mod tests {
     #[test]
     fn advertised_groups_complete_exchanges() {
         for group in super::super::default_provider().kx_groups {
-            let client = group.start_exchange(Buf::new()).unwrap();
+            let client = group.start_exchange(Buf::new(), None).unwrap();
             let mut server_share = Buf::new();
             let mut server_secret = Buf::new();
             if group.name() == NamedGroup::X25519MLKEM768 {
@@ -251,7 +263,7 @@ mod tests {
                     .complete_exchange(client.pub_key(), &mut server_share, &mut server_secret)
                     .unwrap();
             } else {
-                let server = group.start_exchange(Buf::new()).unwrap();
+                let server = group.start_exchange(Buf::new(), None).unwrap();
                 server_share.extend_from_slice(server.pub_key());
                 server
                     .complete(client.pub_key(), &mut server_secret)
@@ -293,13 +305,17 @@ mod tests {
             platform_crypto::HYBRID_SERVER_SHARE_LEN,
             platform_crypto::HYBRID_SERVER_SHARE_LEN + 1,
         ] {
-            let client = KX_GROUP_X25519_MLKEM768.start_exchange(Buf::new()).unwrap();
+            let client = KX_GROUP_X25519_MLKEM768
+                .start_exchange(Buf::new(), None)
+                .unwrap();
             let mut secret = Buf::new();
             secret.extend_from_slice(b"secret");
             assert!(client.complete(&vec![0; len], &mut secret).is_err());
             assert_eq!(secret.as_ref(), b"secret");
         }
-        let client = KX_GROUP_X25519_MLKEM768.start_exchange(Buf::new()).unwrap();
+        let client = KX_GROUP_X25519_MLKEM768
+            .start_exchange(Buf::new(), None)
+            .unwrap();
         let mut share = client.pub_key().to_vec();
         share[..1184].fill(0xff);
         assert!(

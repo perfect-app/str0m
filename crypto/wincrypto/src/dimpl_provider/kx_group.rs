@@ -287,7 +287,11 @@ impl SupportedKxGroup for P256 {
         NamedGroup::Secp256r1
     }
 
-    fn start_exchange(&self, buf: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+    fn start_exchange(
+        &self,
+        buf: Buf,
+        _rng_seed: Option<u64>,
+    ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
         Ok(Box::new(EcdhKeyExchange::new(NamedGroup::Secp256r1, buf)?))
     }
 }
@@ -301,7 +305,11 @@ impl SupportedKxGroup for P384 {
         NamedGroup::Secp384r1
     }
 
-    fn start_exchange(&self, buf: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+    fn start_exchange(
+        &self,
+        buf: Buf,
+        _rng_seed: Option<u64>,
+    ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
         Ok(Box::new(EcdhKeyExchange::new(NamedGroup::Secp384r1, buf)?))
     }
 }
@@ -326,7 +334,7 @@ pub(super) fn kx_groups() -> &'static [&'static dyn SupportedKxGroup] {
     static MLKEM768: AtomicBool = AtomicBool::new(false);
     let x25519 = available(&X25519, || {
         super::x25519::KX_GROUP_X25519
-            .start_exchange(Buf::new())
+            .start_exchange(Buf::new(), None)
             .is_ok()
     });
     let mlkem = x25519 && available(&MLKEM768, super::x25519_mlkem768::mlkem_available);
