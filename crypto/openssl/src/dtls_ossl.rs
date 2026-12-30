@@ -308,7 +308,13 @@ fn srtp_profile_from_id(value: SrtpProfileId) -> Result<SrtpProfile, io::Error> 
 // DTLS Implementation
 // ============================================================================
 
-const DTLS_CIPHERS: &str = "ECDHE+AESGCM:DHE+AESGCM:ECDHE+AES256:DHE+AES256";
+/// The DTLS 1.2 cipher suites on offer, all of them AEAD.
+///
+/// `AES256` also matches the CBC suites, which the exclusions take out by their HMAC.
+/// With encrypt-then-MAC, which OpenSSL negotiates by default, a CBC session fails on a
+/// record whose MAC does not verify, so one forged datagram would end it. With an AEAD
+/// suite OpenSSL discards such a record.
+const DTLS_CIPHERS: &str = "ECDHE+AESGCM:DHE+AESGCM:ECDHE+AES256:DHE+AES256:!SHA1:!SHA256:!SHA384";
 
 struct OsslDtlsImpl {
     tls: TlsStream<IoBuffer>,
@@ -668,6 +674,10 @@ impl DtlsInstance for OsslDtlsInstance {
     }
 
     fn handle_timeout(&mut self, now: Instant) -> Result<(), DtlsImplError> {
+        // Start the client handshake on the first clock update.
+        if self.is_active() && matches!(self.inner.tls.state, State::Init(..)) {
+            self.handle_packet(&[])?;
+        }
         if let Some(timeout) = self.inner.poll_timeout(now) {
             self.next_timeout = Some(timeout);
         }
@@ -791,8 +801,7 @@ mod tests {
     fn connected_pair() -> (OsslDtlsInstance, OsslDtlsInstance) {
         let mut client = new_instance(true);
         let mut server = new_instance(false);
-        // An empty datagram makes the active side send its ClientHello.
-        client.handle_packet(&[]).unwrap();
+        client.handle_timeout(Instant::now()).unwrap();
 
         for _ in 0..HANDSHAKE_ROUNDS {
             for packet in drain_output(&mut client).0 {
@@ -933,5 +942,52 @@ mod tests {
         let output = dtls.poll_output(&mut buf);
 
         assert!(matches!(output, DtlsOutput::Packet(p) if p.len() == 100));
+    }
+
+    #[test]
+    fn refuses_client_that_offers_only_cbc_suites() {
+        let mut client = client_offering("ECDHE+AES256:DHE+AES256:!AESGCM:!AESCCM");
+
+        assert!(server_refuses(&mut client));
+        assert!(!client.inner.is_connected());
+    }
+
+    /// An active instance that offers `ciphers` in place of [`DTLS_CIPHERS`].
+    fn client_offering(ciphers: &str) -> OsslDtlsInstance {
+        let mut instance = new_instance(true);
+        let State::Init(ssl, _) = &mut instance.inner.tls.state else {
+            panic!("a new instance has not started its handshake");
+        };
+        ssl.set_cipher_list(ciphers).unwrap();
+        instance
+    }
+
+    /// Run the handshake against a passive instance, returning whether it refused.
+    fn server_refuses(client: &mut OsslDtlsInstance) -> bool {
+        let mut server = new_instance(false);
+        let mut refused = false;
+        client.handle_packet(&[]).unwrap();
+
+        for _ in 0..HANDSHAKE_ROUNDS {
+            for packet in drain_output(client).0 {
+                refused |= server.handle_packet(&packet).is_err();
+            }
+            for packet in drain_output(&mut server).0 {
+                // The alert that reports the refusal is an error to the client.
+                let _ = client.handle_packet(&packet);
+            }
+        }
+
+        assert_eq!(refused, !server.inner.is_connected());
+        refused
+    }
+
+    /// The exclusions that remove the CBC suites leave the AEAD ones in place.
+    #[test]
+    fn accepts_client_that_offers_only_ccm_suites() {
+        let mut client = client_offering("ECDHE+AESCCM");
+
+        assert!(!server_refuses(&mut client));
+        assert!(client.inner.is_connected());
     }
 }

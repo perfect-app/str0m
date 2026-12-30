@@ -242,11 +242,24 @@
 //!         }
 //!     };
 //!
+//!     // Anyone can send to the socket, so ask `accepts` before feeding.
+//!     let input = if rtc.accepts(&input) {
+//!         input
+//!     } else {
+//!         Input::Timeout(Instant::now())
+//!     };
+//!
 //!     rtc.handle_input(input).unwrap();
 //!
 //!     // === Step 6: back to the top of the outer loop (goto step 3). ===
 //! }
 //! ```
+//!
+//! The application decides which packets to deliver. Even a dedicated UDP
+//! socket can receive packets from other addresses. `Rtc::handle_input`
+//! does not check the source address of DTLS, RTP or RTCP packets. An
+//! unexpected DTLS message can interrupt the handshake, so the loop above
+//! checks `Rtc::accepts` first.
 //!
 //! ## Sending media data
 //!
@@ -965,6 +978,13 @@ enum RtcState {
     Closed,
 }
 
+impl RtcState {
+    fn dtls_error(&mut self, error: DtlsError) -> RtcError {
+        *self = Self::Closed;
+        error.into()
+    }
+}
+
 struct SendAddr {
     proto: net::Protocol,
     source: SocketAddr,
@@ -1368,6 +1388,9 @@ impl Rtc {
     /// the DTLS fingerprint from the setup not matching that of the TLS negotiation
     /// (since that would potentially indicate a MITM attack!).
     ///
+    /// A DTLS backend error immediately disconnects the instance. The operation
+    /// returns [`RtcError::Dtls`] and subsequent calls to `is_alive()` return `false`.
+    ///
     /// The instance can be manually disconnected using [`Rtc::disconnect()`].
     ///
     /// During shutdown, this remains `true` until [`Rtc::poll_output()`]
@@ -1597,7 +1620,9 @@ impl Rtc {
 
         self.dtls.set_active(active);
 
-        self.dtls.start(self.last_now)?;
+        self.dtls
+            .start(self.last_now)
+            .map_err(|e| self.state.dtls_error(e))?;
 
         Ok(())
     }
@@ -1773,7 +1798,9 @@ impl Rtc {
         }
 
         if self.state == RtcState::Alive && self.send_addr.is_some() {
-            self.dtls.maybe_start(true, self.last_now)?;
+            self.dtls
+                .maybe_start(true, self.last_now)
+                .map_err(|e| self.state.dtls_error(e))?;
         }
 
         // Handle DTLS timeout before polling output so any retransmit packets
@@ -1783,12 +1810,9 @@ impl Rtc {
             if timeout <= self.last_now {
                 self.next_dtls_timeout = None;
 
-                if let Err(error) = self.dtls.handle_timeout(self.last_now) {
-                    // A failed timer transition leaves DTLS unrecoverable. Close the
-                    // RTC so continued polling cannot expose the same due timeout again.
-                    self.disconnect();
-                    return Err(error.into());
-                }
+                self.dtls
+                    .handle_timeout(self.last_now)
+                    .map_err(|e| self.state.dtls_error(e))?;
             }
         }
 
@@ -1861,7 +1885,7 @@ impl Rtc {
                     return Ok(Some(Output::Event(Event::Closed)));
                 }
                 other => {
-                    return Err(RtcError::Dtls(DtlsError::Io(std::io::Error::other(
+                    return Err(self.state.dtls_error(DtlsError::Io(std::io::Error::other(
                         format!("Unexpected DTLS output: {other:?}"),
                     ))));
                 }
@@ -1874,24 +1898,16 @@ impl Rtc {
 
         while let Some(e) = self.sctp.poll() {
             match e {
+                // Once close_notify has started we cannot write more application data.
+                SctpEvent::Transmit { .. } if self.close_dtls_started => continue,
                 SctpEvent::Transmit { mut packets } => {
                     if let Some(v) = packets.front() {
                         if let Err(e) = self.dtls.handle_input(v) {
                             if is_would_block(&e) {
                                 self.sctp.push_back_transmit(packets);
                                 break;
-                            } else if self.state == RtcState::Closing {
-                                debug!(
-                                    "Dropping SCTP transmit while closing after DTLS error: {e}"
-                                );
-                                packets.pop_front();
-                                if !packets.is_empty() {
-                                    self.sctp.push_back_transmit(packets);
-                                }
-                                return Ok(None);
-                            } else {
-                                return Err(e.into());
                             }
+                            return Err(self.state.dtls_error(e));
                         }
 
                         packets.pop_front();
@@ -2001,10 +2017,15 @@ impl Rtc {
     // Called only after the output pipeline has drained.
     fn poll_timeout(&mut self) -> Instant {
         if self.readiness.wants_timeout() {
+            let ice_timeout = if self.ice.needs_first_timeout() {
+                Some(self.last_now)
+            } else {
+                self.ice.poll_timeout()
+            };
             let stats_timeout = self.stats.as_mut().and_then(|s| s.poll_timeout());
             let time_and_reason = (None, Reason::NotHappening)
                 .soonest((self.next_dtls_timeout, Reason::DTLS))
-                .soonest((self.ice.poll_timeout(), Reason::Ice))
+                .soonest((ice_timeout, Reason::Ice))
                 .soonest(self.session.poll_timeout())
                 .soonest((self.sctp.poll_timeout(), Reason::Sctp))
                 .soonest((self.chan.poll_timeout(&self.sctp), Reason::Channel))
@@ -2045,11 +2066,19 @@ impl Rtc {
     /// Check if this `Rtc` instance accepts the given input. This is used for demultiplexing
     /// several `Rtc` instances over the same UDP server socket.
     ///
+    /// Even with a dedicated socket, use this method to check the source address before
+    /// passing DTLS, RTP or RTCP packets to [`Rtc::handle_input()`], unless the application
+    /// already checks the source itself.
+    ///
     /// [`Input::Timeout`] is always accepted. [`Input::Receive`] is tested against the nominated
     /// ICE candidate. If that doesn't match and the incoming data is a STUN packet, the accept call
     /// is delegated to the ICE agent which recognizes the remote peer from `a=ufrag`/`a=password`
-    /// credentials negotiated in the SDP. If that also doesn't match, all remote ICE candidates are
-    /// checked for a match.
+    /// credentials negotiated in the SDP. Other data is accepted only from a remote address that
+    /// ICE has verified with a STUN request/response.
+    ///
+    /// If the first DTLS datagram arrives before ICE verifies the peer's address, this method
+    /// returns `false`. Dropping that datagram relies on the peer retransmitting it. If the peer
+    /// might not retransmit, keep the datagram and check it again after processing STUN input.
     ///
     /// In a server setup, the server would try to find an `Rtc` instances using [`Rtc::accepts()`].
     /// The first found instance would be given the input via [`Rtc::handle_input()`].
@@ -2103,6 +2132,9 @@ impl Rtc {
     /// Provide input to this `Rtc` instance. Input is either a [`Input::Timeout`] for some
     /// time that was previously obtained from [`Rtc::poll_output()`], or [`Input::Receive`]
     /// for network data.
+    ///
+    /// STUN is checked against the ICE credentials. Other network data is handled whatever its
+    /// source, so the caller decides what to deliver, for example by asking [`Rtc::accepts()`].
     ///
     /// Both the timeout and the network data contains a [`std::time::Instant`] which drives
     /// time forward in the instance. For network data, the intention is to record the time
@@ -2175,7 +2207,7 @@ impl Rtc {
 
     fn start_dtls_close(&mut self) -> Result<(), RtcError> {
         if !self.close_dtls_started {
-            self.dtls.close()?;
+            self.dtls.close().map_err(|e| self.state.dtls_error(e))?;
             self.close_dtls_started = true;
         }
 
@@ -2300,12 +2332,13 @@ impl Rtc {
                 drop(readiness.wake());
             }
             Dtls(dtls_packet) => {
-                // A failed receive can still change DTLS state and timers.
                 let _wake = readiness.wake();
                 if *state == RtcState::Alive {
-                    dtls.maybe_start(false, recv_time.max(*last_now))?;
+                    dtls.maybe_start(false, recv_time.max(*last_now))
+                        .map_err(|e| state.dtls_error(e))?;
                 }
-                dtls.handle_receive(dtls_packet)?;
+                dtls.handle_receive(dtls_packet)
+                    .map_err(|e| state.dtls_error(e))?;
             }
             Rtp(rtp) => session.handle_rtp_receive(recv_time, rtp, &mut readiness.wake()),
             Rtcp(rtcp) => session.handle_rtcp_receive(recv_time, rtcp, &mut readiness.wake()),

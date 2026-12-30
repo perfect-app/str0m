@@ -240,15 +240,28 @@ impl VideoTest {
     }
 
     fn received_frames(&self) -> Vec<(u64, u64, bool)> {
+        self.received_frames_with_elapsed_time()
+            .into_iter()
+            .map(|(start, end, contiguous, _)| (start, end, contiguous))
+            .collect()
+    }
+
+    /// Received frames, each with the media time since the first one.
+    fn received_frames_with_elapsed_time(&self) -> Vec<(u64, u64, bool, i64)> {
+        let mut first_time = None;
         self.receiver
             .events
             .iter()
             .filter_map(|(_, event)| match event {
-                Event::MediaData(data) => Some((
-                    **data.seq_range.start(),
-                    **data.seq_range.end(),
-                    data.contiguous,
-                )),
+                Event::MediaData(data) => {
+                    let time = data.time.numer() as i64;
+                    Some((
+                        **data.seq_range.start(),
+                        **data.seq_range.end(),
+                        data.contiguous,
+                        time - *first_time.get_or_insert(time),
+                    ))
+                }
                 _ => None,
             })
             .collect()
@@ -479,6 +492,71 @@ fn video_reorder_timeout_temporal_dependencies() -> Result<(), RtcError> {
         assert_eq!(t.received_frames().len(), 4);
         assert_ne!(t.receiver.last_timeout_reason(), Reason::ReceiveReorder);
     }
+    Ok(())
+}
+
+/// A VP9 picture can end without a marker when the sender drops its top spatial layer.
+/// The start of the next picture then ends it (#1266).
+#[test]
+fn video_vp9_dropped_spatial_layer_without_marker() -> Result<(), RtcError> {
+    let mut t = VideoTest::with_codec(Rtc::builder(), false, Codec::Vp9)?;
+    // I/L/F/B/E, PictureID, SID (TID=0), D for S1; flexible mode, one packet per layer.
+    let key = |picture: u8, sid: u8| vec![0xbc, picture, sid << 1 | sid, 0x80];
+    // As above with P and P_DIFF=1. S1 does not depend on S0, as in L2T3_KEY.
+    let delta = |picture: u8, sid: u8| vec![0xfc, picture, sid << 1, 1 << 1, 0x84];
+
+    t.write(1337.into(), 47_000, 3000, &key(1, 0), false)?;
+    t.write(1337.into(), 47_001, 3000, &key(1, 1), true)?;
+    // S1 is dropped from pictures 2 and 3.
+    t.write(1337.into(), 47_002, 6000, &delta(2, 0), false)?;
+    assert_eq!(
+        t.received_frames(),
+        [(47_000, 47_001, true)],
+        "the next packet may still be S1 of picture 2"
+    );
+    t.write(1337.into(), 47_003, 9000, &delta(3, 0), false)?;
+    assert_eq!(
+        t.received_frames(),
+        [(47_000, 47_001, true), (47_002, 47_002, true)],
+        "the start of picture 3 ends picture 2"
+    );
+    t.write(1337.into(), 47_004, 12_000, &delta(4, 0), false)?;
+    t.write(1337.into(), 47_005, 12_000, &delta(4, 1), true)?;
+
+    // No packet is missing, so every picture is released without waiting for a deadline.
+    assert_eq!(
+        t.received_frames(),
+        [
+            (47_000, 47_001, true),
+            (47_002, 47_002, true),
+            (47_003, 47_003, true),
+            (47_004, 47_005, true)
+        ]
+    );
+    Ok(())
+}
+
+/// A VP9 picture without a marker is a complete successor to a lost one, so it gets a deadline.
+#[test]
+fn video_vp9_loss_before_picture_without_marker() -> Result<(), RtcError> {
+    let timeout = Duration::from_millis(300);
+    let mut t = VideoTest::with_codec(Rtc::builder(), false, Codec::Vp9)?;
+    // I/P/L/F/B/E, PictureID, SID=0 (TID=0), P_DIFF=1; flexible mode.
+    let delta = |picture: u8| vec![0xfc, picture, 0, 1 << 1, 0x84];
+    t.write(1337.into(), 47_000, 3000, &[0xbc, 1, 0, 0x80], true)?;
+    // Picture 2 (sequence 47001) is permanently missing. S1 is dropped from picture 3.
+    t.write(1337.into(), 47_002, 9000, &delta(3), false)?;
+    let deadline = t.now + timeout;
+    t.advance_to(t.now + Duration::from_millis(33))?;
+    // Picture 4 starts, but does not complete.
+    t.write(1337.into(), 47_003, 12_000, &delta(4), false)?;
+    t.advance_to(deadline - Duration::from_nanos(1))?;
+    assert_eq!(t.received_frames(), [(47_000, 47_000, true)]);
+    t.advance_to(deadline)?;
+    assert_eq!(
+        t.received_frames(),
+        [(47_000, 47_000, true), (47_002, 47_002, false)]
+    );
     Ok(())
 }
 
@@ -990,6 +1068,105 @@ fn video_same_ssrc_restart_after_pause_accepts_new_keyframe() -> Result<(), RtcE
             "keyframe after PictureID {previous_picture_id} was not emitted"
         );
     }
+    Ok(())
+}
+
+/// A network stall is not a sender pause: a reordered frame arriving first
+/// after it must keep its own media time.
+#[test]
+fn video_reordered_frame_after_network_stall_keeps_media_time() -> Result<(), RtcError> {
+    let mut t = VideoTest::new(Rtc::builder(), false)?;
+    t.write(1337.into(), 47_000, 3000, &[0x10, 0, 0], true)?;
+    // Frame 47_001 is held up; the head of the next frame overtakes it.
+    t.write(1337.into(), 47_002, 9000, &[0x10, 0, 0], false)?;
+    // Nothing arrives for long enough that the receiver reports a pause.
+    t.advance_to(t.now + Duration::from_millis(1500))?;
+    assert!(
+        t.receiver
+            .events
+            .iter()
+            .any(|(_, event)| matches!(event, Event::StreamPaused(p) if p.paused))
+    );
+
+    t.write(1337.into(), 47_001, 6000, &[0x10, 0, 0], true)?;
+    t.write(1337.into(), 47_003, 9000, &[0x00, 0], true)?;
+    t.write(1337.into(), 47_004, 12000, &[0x10, 0, 0], true)?;
+    assert_eq!(
+        t.received_frames_with_elapsed_time(),
+        [
+            (47_000, 47_000, true, 0),
+            (47_001, 47_001, true, 3000),
+            (47_002, 47_003, true, 6000),
+            (47_004, 47_004, true, 9000)
+        ]
+    );
+    Ok(())
+}
+
+/// Late frames that are dropped after a network stall must not shift the
+/// media time of the frames that follow.
+#[test]
+fn video_dropped_late_frames_after_network_stall_keep_media_time() -> Result<(), RtcError> {
+    let mut t = VideoTest::new(Rtc::builder(), false)?;
+    t.write(1337.into(), 47_000, 3000, &[0x10, 0, 0], true)?;
+    // Frames 47_001 and 47_002 are held up; the next frame overtakes them.
+    t.write(1337.into(), 47_003, 12000, &[0x10, 0, 0], true)?;
+    // Nothing arrives for long enough that the receiver gives up on the
+    // missing frames and reports a pause.
+    t.advance_to(t.now + Duration::from_millis(1500))?;
+    assert!(
+        t.receiver
+            .events
+            .iter()
+            .any(|(_, event)| matches!(event, Event::StreamPaused(p) if p.paused))
+    );
+
+    // The held-up frames arrive newest first and are dropped as too old.
+    t.write(1337.into(), 47_002, 9000, &[0x10, 0, 0], true)?;
+    t.write(1337.into(), 47_001, 6000, &[0x10, 0, 0], true)?;
+    t.write(1337.into(), 47_004, 15000, &[0x10, 0, 0], true)?;
+    t.write(1337.into(), 47_005, 18000, &[0x10, 0, 0], true)?;
+    assert_eq!(
+        t.received_frames_with_elapsed_time(),
+        [
+            (47_000, 47_000, true, 0),
+            (47_003, 47_003, false, 9000),
+            (47_004, 47_004, true, 12000),
+            (47_005, 47_005, true, 15000)
+        ]
+    );
+    Ok(())
+}
+
+/// A late packet arriving first after a network stall must still complete its frame.
+#[test]
+fn video_late_packet_after_network_stall_completes_frame() -> Result<(), RtcError> {
+    let mut t = VideoTest::new(Rtc::builder(), false)?;
+    t.write(1337.into(), 47_000, 3000, &[0x10, 0, 0], true)?;
+    // The middle packet 47_002 of the next frame is held up.
+    t.write(1337.into(), 47_001, 6000, &[0x10, 0, 0], false)?;
+    t.write(1337.into(), 47_003, 6000, &[0x00, 0], true)?;
+    // The head of the frame after it overtakes the held-up packet.
+    t.write(1337.into(), 47_004, 9000, &[0x10, 0, 0], false)?;
+    // Nothing arrives for long enough that the receiver reports a pause.
+    t.advance_to(t.now + Duration::from_millis(1500))?;
+    assert!(
+        t.receiver
+            .events
+            .iter()
+            .any(|(_, event)| matches!(event, Event::StreamPaused(p) if p.paused))
+    );
+
+    t.write(1337.into(), 47_002, 6000, &[0x00, 0], false)?;
+    t.write(1337.into(), 47_005, 9000, &[0x00, 0], true)?;
+    assert_eq!(
+        t.received_frames(),
+        [
+            (47_000, 47_000, true),
+            (47_001, 47_003, true),
+            (47_004, 47_005, true)
+        ]
+    );
     Ok(())
 }
 
